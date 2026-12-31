@@ -1,0 +1,14 @@
+{
+  "name": "nightprune",
+  "description": "Nightly dead-code removal, checked by the project's own tests.",
+  "owner": {
+    "name": "nightprune contributors"
+  },
+  "plugins": [
+    {
+      "name": "nightprune",
+      "source": "./",
+      "description": "Removes dead code from active projects every night and proves each change with the project's own checks."
+    }
+  ]
+}

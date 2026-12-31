@@ -1,0 +1,15 @@
+{
+  "name": "nightprune",
+  "version": "0.1.0",
+  "description": "Removes dead code from active projects every night and proves each change with the project's own checks.",
+  "license": "MIT",
+  "keywords": [
+    "dead-code",
+    "cleanup",
+    "refactoring",
+    "scheduled"
+  ],
+  "author": {
+    "name": "nightprune contributors"
+  }
+}
