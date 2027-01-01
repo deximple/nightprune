@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
-from .core import WINDOWS, git_z, log, long_path, run
+from .core import WINDOWS, git, git_z, log, long_path, run
 from .guard import CANARY
 from .source import ENTRY, INSTALLED, Tree, is_test, language, matches
 
@@ -244,13 +244,50 @@ def run_check(check, checkout, timeout):
             "output": "" if result.ok else tail(result.out)}
 
 
-def run_all(checks, checkout, timeout, stop_early=False):
+def run_all(checks, checkout, timeout):
+    return [run_check(check, checkout, timeout) for check in checks]
+
+
+def judge(checks, checkout, timeout):
+    """Run the checks on a change until a steady one fails. An unsteady one that fails gets a second chance after the others."""
     results = []
     for check in checks:
         results.append(run_check(check, checkout, timeout))
-        if stop_early and not results[-1]["ok"]:
-            break
+        if not results[-1]["ok"] and not check.get("unsteady"):
+            return results
+    for i, check in enumerate(checks):
+        if not results[i]["ok"]:
+            results[i] = run_check(check, checkout, timeout)
     return results
+
+
+def rewritten(checkout):
+    """Tracked files that the checks have changed since the last `git add` or checkout."""
+    return set(git_z(checkout, "diff", "--name-only", "--no-renames", "-z"))
+
+
+def baseline(checks, checkout, timeout):
+    """Run the checks twice on the untouched code, and a third time if the two runs differ. Returns (results, files they rewrite).
+
+    A check that fails in one of three runs is unsteady. It can still turn a change down, but its word proves nothing."""
+    results = run_all(checks, checkout, timeout)
+    written = rewritten(checkout)
+    git(checkout, "checkout", "-q", "--", ".")
+    # Again, because a check that fails the second time, for example on its own output, would later blame every change.
+    # The ones that passed go first, so that they pass without help from a check that is not reliable.
+    order = [i for i, r in sorted(enumerate(results), key=lambda r: not r[1]["ok"]) if r["ok"] or not r["note"]]  # not if it hung or its program is missing
+    second = {i: run_check(checks[i], checkout, timeout) for i in order}
+    git(checkout, "checkout", "-q", "--", ".")  # so that a check does not pass only because a later one has written a tracked file
+    for i, first in enumerate(results):
+        if i not in second or first["ok"] == second[i]["ok"]:
+            continue
+        third = run_check(checks[i], checkout, timeout)
+        if third["ok"]:
+            results[i] = dict(third, ok=False, unsteady=True, note="It failed in one of three runs.",
+                              output=(second[i] if first["ok"] else first)["output"])
+        elif first["ok"]:
+            results[i] = dict(third, note="It passes in a fresh checkout and fails when it runs again.")
+    return results, written
 
 
 def broken(raw, path):

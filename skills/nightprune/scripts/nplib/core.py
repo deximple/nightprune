@@ -46,15 +46,32 @@ def long_path(path):
 
 def remove_tree(path):
     """Delete a folder without following links in it. Returns whether it is gone."""
-    def retry(func, name, _):
+    top = long_path(path)
+
+    def retry(func, name, _):  # a read-only file stops the deletion on Windows
         try:
-            os.chmod(name, 0o700)  # read-only files stop the deletion on Windows
-            func(name)
+            if WINDOWS and not os.path.islink(name):
+                os.chmod(name, 0o700)
+                func(name)
         except OSError:
             pass
-    if os.path.isdir(str(path)):
-        shutil.rmtree(long_path(path), onerror=retry)
+    if os.path.isdir(top) and not os.path.islink(top):
+        shutil.rmtree(top, onerror=retry)
+        if os.path.isdir(top) and not WINDOWS:  # a closed folder stops it elsewhere
+            _open(top)
+            for folder, names, _ in os.walk(top):
+                for name in names:
+                    _open(os.path.join(folder, name))
+            shutil.rmtree(top, ignore_errors=True)
     return not os.path.exists(str(path))
+
+
+def _open(folder):
+    try:
+        if not os.path.islink(folder):
+            os.chmod(folder, 0o700)
+    except OSError:
+        pass
 
 
 class Result:

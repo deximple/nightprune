@@ -136,7 +136,7 @@ def cmd_schedule(a):
         print("The daily job is gone. Settings and reports stay in %s." % home())
         return 0
     if a.action == "install":
-        how, agent, tried = schedule.install(a.time, a.agent)
+        how, agent, tried = schedule.install(a.time, a.agent, a.python)
         print("Daily job installed in %s at %s, with %s." % (how, a.time, agent))
         if schedule.advice(how):
             print(schedule.advice(how))
@@ -153,10 +153,11 @@ def cmd_schedule(a):
         print("PROBLEM: %s does not answer%s, so nightly runs will fail.\n%s" % (agent, " through the scheduler" if tried["real"] else "", tried["detail"]))
         if agent == "claude":
             print("If this is a login problem, run `claude setup-token`, save the token in %s and run `schedule test`." % (home() / "claude-token"))
-    if tried["ok"] and tried["blocked"]:
+    if tried["blocked"]:
         print("PROBLEM: the system does not let the daily job read these projects:\n  %s" % "\n  ".join(tried["blocked"]))
         if sys.platform == "darwin":
-            print("Click Allow if macOS shows a dialog, or open System Settings, Privacy & Security, Files and Folders. Then run `schedule test`.")
+            print("Click Allow if macOS shows a dialog, or open System Settings, Privacy & Security, Files and Folders. Then run `schedule test`.\n"
+                  "macOS decides this for each Python. One that may already read the folder can run the job: `schedule install --time HH:MM --python PATH`.")
     return 0 if tried["ok"] and not tried["blocked"] else 1
 
 
@@ -223,6 +224,7 @@ def main():
     c.add_argument("action", choices=["install", "remove", "test"])
     c.add_argument("--time", default="04:17", help="HH:MM, local time (default 04:17)")
     c.add_argument("--agent", choices=agents.ORDER)
+    c.add_argument("--python", metavar="PATH", help="the Python that runs the job, for example one that macOS already lets read the projects")
     add("status", cmd_status, "schedule, last run and projects")
 
     a = p.parse_args()

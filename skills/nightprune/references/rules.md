@@ -10,7 +10,7 @@ Removing live code costs the user far more than leaving dead code. When you are 
 - New files.
 - Edits to tests, generated or vendored code, migrations, config files or manifests.
 - A deleted file that code or configuration still names, and a removed function that other code still calls.
-- Removing a function, class or file that unfinished work uses (uncommitted edits, stashes, other worktrees and recent branches).
+- Removing a function, class or file that unfinished work uses (uncommitted edits, stashes, other worktrees and recent branches that are not merged).
 - Any change after which one of the project's checks fails.
 
 One rejected edit sends back the whole round, so leave out the doubtful ones.

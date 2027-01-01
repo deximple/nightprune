@@ -1,11 +1,14 @@
 """Reading source trees: languages, path rules, word counts, dead-code candidates and unfinished work."""
 import fnmatch
+import functools
+import posixpath
 import re
+import subprocess
 import time
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 
-from .core import git, git_ok, git_z, home
+from .core import NO_WINDOW, Stop, git, git_ok, git_z, home
 
 LANGS = {
     "js": ".js .jsx .ts .tsx .mjs .cjs .mts .cts .vue .svelte .astro",
@@ -28,12 +31,16 @@ INSTALLED = {"node_modules", ".venv", "venv"}
 TESTS = ["*/test/*", "*/tests/*", "*/__tests__/*", "*/spec/*", "*/e2e/*", "*/androidtest/*", "*test/java/*",
          "*test/kotlin/*", "*/*tests/*.swift", "*/*.tests/*", "*.test.*", "*.spec.*", "*_test.*", "*/test_*.py", "*/tests.py", "*/test.py", "*.test-d.ts",
          "*/conftest.py", "*test.kt", "*test.java", "*tests.swift", "*tests.cs", "*test.cs", "*/__mocks__/*", "*/fixtures/*"]
-BUILT = ["*/dist/*", "/build/*", "/out/*", "*.min.*", "*/vendor/*", "*/third_party/*", "*/node_modules/*", "*/pods/*"]
+OUTPUT = ["*/dist/*", "/build/*", "/out/*", "*.min.*"]
+BUILT = OUTPUT + ["*/vendor/*", "*/third_party/*", "*/node_modules/*", "*/pods/*"]
 PROTECTED = BUILT + ["*migrations/*", "*/migration/*", "*/migrate/*", "*/alembic/*", "*/generated/*", "*/__generated__/*",
                      "*.generated.*", "*.g.dart", "*.freezed.dart", "*.pb.*", "*_pb2*.py", "*/setup.py", "*/package.swift",
                      "*.config.*", "*.conf.*", "*/doc*/conf.py", "*.d.ts", "*/.*", "*/[0-9][0-9][0-9]*"] + \
             ["*_%s.go" % s for s in "linux windows darwin freebsd unix js wasm amd64 arm64 386 arm".split()]
-GENERATED = re.compile(r"DO NOT EDIT|@generated", re.I)
+GENERATED = re.compile(r"DO NOT EDIT|should not be edited|@generated|\bauto-?generated", re.I)
+LARGE = 1000000
+# The message of a commit that takes something back, as git, servers and people write it.
+TAKES_BACK = r"(^[-*+ ]*|[]):(] *|this |^[a-z][a-z0-9]*-[0-9]+ +)(revert(s|ed|ing)?|roll(s|ed|ing)? ?back|back(s|ed|ing)? ?out|undo(es|ing)?)([^a-z]|$)"
 DOCS = ["*.md", "*.rst", "*/changelog*"]
 # Documentation sites run the imports in their pages. A usage example names the package, not a relative path.
 DOC_CODE = re.compile(r"^\s*import\b.*['\"]\.{1,2}/.*$", re.M)
@@ -140,6 +147,45 @@ def defined_on(line, lang):
     return None if name in KEYWORDS else name
 
 
+def place(path):
+    """The path under which other files load a file: without its extension, and the folder for an index file."""
+    p = PurePosixPath(path)
+    stem = p.stem if language(path) else p.name
+    stem = stem.rpartition(".")[0] if stem.rpartition(".")[2] in VARIANTS else stem
+    return p.parent if stem in ("index", "__init__", "mod") else p.parent / stem
+
+
+def loads(name, module, user, path):
+    """Can `user`, which imports `name` from `module`, load the file `path`? Where the search for a module starts is not known."""
+    target, python = place(path), language(user) == "python"
+    if module.startswith("."):
+        if python:
+            above = len(module) - len(module.lstrip("."))
+            module = "../" * (above - 1) + "./" + module[above:].replace(".", "/")
+        return place(posixpath.normpath((PurePosixPath(user).parent / module).as_posix())) == target
+    if language(user) == "js":
+        parts = list(place(re.sub(r"^\W+", "", module)).parts)  # without the sign of an alias, as in "@/lib/calc"
+    else:
+        parts = [p for p in re.split(r"[.:\\]+", module) if p]
+        if parts[-1:] == [name] and not python:  # import static shop.Prices.total
+            parts.pop()
+    return bool(parts) and target.parts[-len(parts):] == tuple(parts)
+
+
+def passes_on(name, text, lang):
+    """Can others perhaps still import `name` from a file with this text, which no longer defines it?"""
+    if re.search(r"\bexport\s*\*|\bimport\s+\*(?!\s*as\b)|\buse\b[^;\n]*\*|\bmodule\.exports\b|\bexport\b[^;\n]*\bdefault\b", text):
+        return True
+    return name in text and re.search(r"%s(?<![\w$])%s(?![\w$])" % (r"\bexports?\b[^;]*" if lang == "js" else "", re.escape(name)), text) is not None
+
+
+def renamed_import(name, text):
+    """Does `text` import something for the whole file under the new name `name`, as in `import { other as name }`?"""
+    # Not indented, because an import inside a function counts only there. A statement goes on after a line end only inside brackets or after a backslash.
+    statement = r"^(?:import|from[ \t]+[\w.]+[ \t]+import)\b(?:[^;'\"=\n{(#/]|\\\r?\n)*(?:[{(][^;'\"=})#/]{0,5000}?)?\bas\s+%s(?![\w$])"
+    return re.search(statement % re.escape(name), text, re.M) is not None
+
+
 def definitions(text, lang, local=False):
     """Names that `text` defines for other code: functions, types, members and top-level values, and on request local variables.
 
@@ -221,24 +267,29 @@ def file_pattern(path):
     return NAME_PART.findall(stem), stem, refers
 
 
+def text_of(full):
+    """A text file's content. None for other files, for data above 1 MB and for huge or minified code."""
+    if full.is_symlink() or not full.is_file() or full.stat().st_size > (20 if language(full.name) else 1) * LARGE:
+        return None
+    raw = full.read_bytes()
+    if b"\0" in raw[:4096] or len(raw) > LARGE and len(raw) > 5000 * raw.count(b"\n"):
+        return None
+    return raw.decode("utf-8", "replace")
+
+
 class Tree:
     """Every tracked text file of a checkout, with word counts and an index for names of files."""
-
-    LIMIT = 1000000
 
     def __init__(self, checkout):
         self.root = Path(checkout)
         self.texts = {}
         for path in git_z(checkout, "ls-files", "-z"):
-            full = self.root / path
             try:
-                if path == ".nightprune.json" or full.is_symlink() or not full.is_file() or full.stat().st_size > self.LIMIT:
-                    continue
-                raw = full.read_bytes()
+                text = None if path == ".nightprune.json" else text_of(self.root / path)
             except OSError:
                 continue
-            if b"\0" not in raw[:4096]:
-                self.texts[path] = raw.decode("utf-8", "replace")
+            if text is not None:
+                self.texts[path] = text
         self.words = {p: words(t) for p, t in self.texts.items()}
         self.total = Counter()
         self.where = defaultdict(set)
@@ -272,6 +323,8 @@ class Tree:
                     for block in EXPORT_LIST.findall(self.texts[path]):
                         listed.update(words(block))
         for path in self.editable(keep):
+            if len(self.texts[path]) > LARGE:  # mostly generated, and its thousands of names would crowd out the others
+                continue
             lang, previous = language(path), ""
             for number, line in enumerate(self.texts[path].splitlines(), 1):
                 name = defined_on(line, lang)
@@ -322,13 +375,38 @@ def new_files(checkout):
     return git_z(checkout, "ls-files", "-z", "--others", "--exclude-standard", "--", ".", *skip)
 
 
+def patch_ids(repo, command, *args):
+    """{id: commit} of what `git diff` or `git log -p` changes. The ids do not depend on line numbers."""
+    base = ["git", "-C", str(repo), "-c", "log.follow=false"]
+    # One process feeds the other, because the history of a large generated file does not fit into memory.
+    diff = subprocess.Popen(base + [command, "--no-ext-diff", "--no-color", "--full-index"] + list(args), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    ids = subprocess.run(base + ["patch-id", "--stable"], stdin=diff.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    diff.stdout.close()
+    if diff.wait() or ids.returncode:
+        raise Stop("git %s failed while looking for merged branches." % command)
+    return dict(l.split()[:2] for l in ids.stdout.decode("ascii", "replace").splitlines())
+
+
+@functools.lru_cache(maxsize=None)
+def squashed(repo, base, fork, tip):
+    """Is the whole change from `fork` to `tip` one commit of `base`, and still in effect there? All three are commit ids."""
+    files = git_z(repo, "diff", "--name-only", "--no-renames", "-z", fork, tip)
+    if not files:
+        return True
+    later = patch_ids(repo, "log", "-p", "--full-diff", "--no-merges", "--format=commit %H", "%s..%s" % (fork, base), "--", ":(literal)" + files[0])
+    whole = [later.get(i) for i in patch_ids(repo, "diff", fork, tip)]
+    return bool(whole) and None not in whole and not set(patch_ids(repo, "diff", tip, fork)) & set(later)
+
+
 class Unfinished:
     """Work that is not on the base branch yet: edits, new files, stashes and recent branches, in every worktree.
 
-    Code can look dead on the base branch and already be in use there."""
+    Code can look dead on the base branch and already be in use there. A branch that was squash-merged is done.
+    What was taken back lately can return, whatever way it had been merged."""
 
     def __init__(self, repo, base, days=30):
-        self.repo, self.base = repo, base
+        self.repo, self.base = repo, git(repo, "rev-parse", "--verify", base + "^{commit}").strip()
         self.texts, self.owner, self.parts = [], {}, set()
         for place in worktrees(repo):
             code, head = git(place, "rev-parse", "--verify", "-q", "HEAD", check=False)
@@ -343,15 +421,23 @@ class Unfinished:
             self._diff(git(repo, "stash", "show", "-p", "--no-color", entry, check=False)[1], entry)
             # `stash -u` keeps new files in a third parent, which `stash show` leaves out.
             self._diff(git(repo, "show", "--format=", "--no-ext-diff", "--no-color", entry + "^3", check=False)[1], entry)
-        refs = git(repo, "for-each-ref", "--format=%(committerdate:unix) %(refname:short)", "refs/heads", "refs/remotes")
+        for commit in git(repo, "log", "-i", "-E", "--grep=" + TAKES_BACK, "--since=%d.days" % days, "--format=%H", self.base).split():
+            code, diff = git(repo, "diff", "--no-ext-diff", "--no-color", commit, commit + "^", "--", check=False)
+            self._diff(diff if code == 0 else "", "what %s took back" % commit[:10])
+        refs = git(repo, "for-each-ref", "--format=%(committerdate:unix) %(refname)", "refs/heads", "refs/remotes", "refs/nightprune")
         for line in refs.splitlines():
             stamp, name = line.split(" ", 1)
-            if float(stamp or 0) > time.time() - days * 86400 and not name.endswith("/HEAD") and "nightprune/" not in name:
-                self._ahead(name, "branch " + name)
+            if name.startswith("refs/nightprune/"):  # fetched at the start of a session, which can still have started from an older commit
+                self._ahead(name, "newer commits of %s on origin" % name.split("/", 2)[2])
+            elif float(stamp or 0) > time.time() - days * 86400 and not re.search(r"/HEAD$|^refs/(?:heads|remotes/[^/]+)/nightprune/", name):
+                self._ahead(name, "branch " + name.split("/", 2)[2])
 
     def _ahead(self, ref, label):
-        if git_ok(self.repo, "merge-base", self.base, ref) and not git_ok(self.repo, "merge-base", "--is-ancestor", ref, self.base):
-            self._diff(git(self.repo, "diff", "--no-ext-diff", "--no-color", "%s...%s" % (self.base, ref)), label)
+        code, tip = git(self.repo, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False)
+        tip = tip.strip()  # a branch can have the name of a folder, a commit id cannot
+        fork = git(self.repo, "merge-base", self.base, tip, check=False)[1].strip() if code == 0 else ""
+        if fork and fork != tip and not squashed(self.repo, self.base, fork, tip):
+            self._diff(git(self.repo, "diff", "--no-ext-diff", "--no-color", fork, tip), label)
 
     def _diff(self, diff, label):
         path, added = "", defaultdict(list)
@@ -364,11 +450,14 @@ class Unfinished:
             self._text(path, "\n".join(lines), label)
 
     def _file(self, full, path, label):
-        if full.is_symlink() or not full.is_file() or full.stat().st_size > Tree.LIMIT:
+        try:
+            text = text_of(full)
+        except FileNotFoundError:
             return
-        raw = full.read_bytes()
-        if b"\0" not in raw[:4096]:
-            self._text(path, raw.decode("utf-8", "replace"), label)
+        except OSError as e:
+            raise Stop("%s cannot be read, so nobody knows what it still uses: %s" % (full, e.strerror))
+        if text is not None:
+            self._text(path, text, label)
 
     def _text(self, path, text, label):
         if matches(path, DOCS):  # prose shares ordinary words with code

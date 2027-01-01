@@ -241,6 +241,8 @@ def nightly(paths=None, agent=None, if_due=False):
         return []
     if if_due and not due(conf.get("time", "04:17"), last_run()["started"]):
         return []
+    if if_due and hasattr(os, "nice"):
+        os.nice(10)  # other programs on the computer go first; Task Scheduler does this by itself
     projects = [str(p) for p in paths or conf["projects"]]
     record = {"started": time.time(), "finished": False, "results": []}
 
@@ -274,9 +276,10 @@ def nightly(paths=None, agent=None, if_due=False):
         if not paths:
             write_json(home() / "last-run.json", record)
     if if_due:
-        ready = [Path(r["project"]).name for r in record["results"] if r["result"].startswith(("Ready", "Opened", "Merged"))]
+        names = lambda *starts: ", ".join(Path(r["project"]).name for r in record["results"] if r["result"].startswith(starts))
+        ready, shut = names("Ready", "Opened", "Merged"), names("the system does not let")
         if silent:
             notify("No run tonight. " + silent.splitlines()[0])
-        elif ready:
-            notify("Cleaned: " + ", ".join(ready))
+        elif ready or shut:
+            notify(". ".join(["Cleaned: " + ready] * bool(ready) + ["Not allowed to read: " + shut] * bool(shut)))
     return record["results"]

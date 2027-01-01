@@ -5,7 +5,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .checks import check_env
+from .checks import check_env, read
 from .core import WINDOWS, git_z, log, run
 from .source import Tree
 
@@ -23,6 +23,22 @@ def _tool(root, name):
     return [name] if shutil.which(name) else None
 
 
+def _ts_projects(root):
+    """Where tsc has to look. A file with `"files": []` only points at the real projects, and tsc would check nothing."""
+    todo, found = ["tsconfig.json"], []
+    while todo and len(found) < 20:  # the word count still covers the rest of a large workspace
+        path = todo.pop(0)
+        path = os.path.normpath(os.path.join(path, "tsconfig.json") if (root / path).is_dir() else path).replace(os.sep, "/")
+        if path in found or path.startswith("..") or not (root / path).is_file():
+            continue
+        found.append(path)
+        text = re.sub(r"(?<!:)//.*", "", read(root / path))
+        listed = re.search(r'"references"\s*:\s*\[(.*?)\]', text, re.S)
+        if listed and re.search(r'"files"\s*:\s*\[\s*\]', text):
+            todo += [os.path.join(os.path.dirname(path), p) for p in re.findall(r'"path"\s*:\s*"([^"]+)"', listed.group(1))]
+    return found
+
+
 def commands(root, allow_download=False):
     """(name, argv, regex that a useful line matches) for each analyzer that applies here."""
     root = Path(root)
@@ -35,8 +51,9 @@ def commands(root, allow_download=False):
             out.append(("knip", knip + ["--no-progress", "--no-exit-code", "--reporter", "compact"], r"\S"))
     if (root / "tsconfig.json").exists():
         tsc = _tool(root, "tsc")
-        if tsc:
-            out.append(("tsc", tsc + ["--noEmit", "--pretty", "false", "--noUnusedLocals", "--noUnusedParameters"], r"TS(6133|6138|6192|6196|6198|7027)\b"))
+        for project in _ts_projects(root) if tsc else ():
+            out.append(("tsc", tsc + ["-p", project, "--noEmit", "--pretty", "false", "--noUnusedLocals", "--noUnusedParameters"],
+                        r"TS(6133|6138|6192|6196|6198|7027)\b"))
     if has(".py"):
         for name, args, useful in (
                 ("vulture", [".", "--min-confidence", "60", "--exclude", ".venv,venv,node_modules"], r"unused|unreachable"),

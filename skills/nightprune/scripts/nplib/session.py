@@ -8,14 +8,18 @@ from . import checks, guard
 from .core import (WINDOWS, Stop, common_dir, default_branch, git, git_ok, git_z, home, log, project_config, read_json,
                    remove_tree, run, slug, state_path, whole_repo, write_json)
 from .guard import LEDGER
-from .source import Tree, Unfinished, still_defined
+from .source import Tree, Unfinished, matches, still_defined
 
 # Hooks and signing can wait for input that never comes at night. The session runs the project's checks itself.
 QUIET = ["-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false"]
 
+# When one of these differs, the packages that are installed in the user's checkout can be the wrong ones.
+DEPENDENCIES = ["*/package.json", "*.lock", "*.lockb", "*-lock.*", "*/requirements*.txt", "*/pyproject.toml",
+                "*/setup.py", "*/setup.cfg", "*/environment.y*ml", "*/composer.json", "*/gemfile"]
+
 
 def load(repo):
-    return read_json(state_path(repo), {"session": None, "last": None, "rejected": {}, "nothing_at": None})
+    return read_json(state_path(repo), {"session": None, "last": None, "rejected": {}, "accepted": [], "nothing_at": None})
 
 
 def save(repo, state):
@@ -31,11 +35,39 @@ def open_session(repo):
     return session
 
 
+def _within(repo, old, new):
+    return git_ok(repo, "merge-base", "--is-ancestor", old, new)
+
+
 def base_ref(repo, cfg):
+    """(base branch, where to start). Teams merge on the server, so the local branch is often behind it."""
     base = default_branch(repo, cfg)
-    if cfg["deliver"] == "pr" and git_ok(repo, "fetch", "-q", "origin", base):
-        return base, "origin/" + base
-    return base, base
+    fetched, tracked = "refs/nightprune/" + base, "refs/remotes/origin/" + base
+    server = cfg["deliver"] != "merge" and git_ok(repo, "remote", "get-url", "origin")
+    for old in git(repo, "for-each-ref", "--format=%(refname)", "refs/nightprune").splitlines():
+        if not server or old != fetched:  # from a time with other settings, so nothing renews it
+            git(repo, "update-ref", "-d", old, check=False)
+    if not server:
+        return base, base
+    # Into a ref of its own, because moving origin/BASE would weaken the user's `git push --force-with-lease`.
+    # Without a terminal and with a time limit, so that a question for a password or a dead line cannot stop the run.
+    patient = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
+    reached = run(["git", "-C", repo] + patient + ["fetch", "-q", "--no-tags", "--refmap=", "origin", "+refs/heads/%s:%s" % (base, fetched)],
+                  repo, 900, dict(os.environ, GIT_TERMINAL_PROMPT="0")).ok
+    if not reached:
+        log("could not fetch %s from origin, so the last known state counts" % base)
+    known = [r for r in (fetched, tracked) if git_ok(repo, "rev-parse", "--verify", "-q", r + "^{commit}")]
+    if not known:
+        return base, base
+    newest = tracked if not reached and known[-1] == tracked and (len(known) == 1 or _within(repo, fetched, tracked)) else known[0]
+    if cfg["deliver"] == "pr":
+        return base, newest
+    if not _within(repo, base, newest):  # the user has commits that are not on the server
+        return base, base
+    if not cfg["setup"] and any(matches(p, DEPENDENCIES) for p in git_z(repo, "diff", "--name-only", "--no-renames", "-z", base, newest, "--")):
+        log("starting from the local %s, because the packages installed here do not fit the newer one. A `setup` command would install them." % base)
+        return base, base
+    return base, newest
 
 
 def branch_tip(repo, branch):
@@ -43,26 +75,70 @@ def branch_tip(repo, branch):
     return out.strip() if code == 0 else None
 
 
-def settle_previous(repo, state, cfg, ref):
-    """Learn what the user did with the last branch. Returns a message while it still waits for review."""
+def _has(repo, commit, removed, deleted):
+    """Which of these names and files the commit still has, or has again."""
+    return set(still_defined(repo, commit, removed)) | {p for p in deleted if git_ok(repo, "cat-file", "-e", "%s:%s" % (commit, p))}
+
+
+def _keys(removed, deleted=()):
+    return {"%s: %s" % (p, n) for p, names in removed.items() for n in names} | set(deleted)
+
+
+def _fork(repo, one, other):
+    return git(repo, "merge-base", one, other, check=False)[1].strip()
+
+
+def _moved(repo, now, tip, removed):
+    """Names that are gone from their file only because the whole file has a new path."""
+    fork, still = _fork(repo, now, tip), set()
+    parts = git_z(repo, "diff", "--name-status", "-M", "--diff-filter=R", "-z", fork, now) if fork else []
+    for old, new in zip(parts[1::3], parts[2::3]):
+        if old in removed and still_defined(repo, now, {new: removed[old]}):
+            still |= _keys({old: removed[old]})
+    return still
+
+
+def _never_there(repo, now, tip, removed, deleted, base):
+    """What the branch has from the server and `now` has not, because the user is behind. That it is missing says nothing."""
+    fork, known = _fork(repo, now, tip), set()
+    for server in ("refs/nightprune/" + base, "refs/remotes/origin/" + base):
+        shared = _fork(repo, server, tip)
+        known |= _has(repo, shared, removed, deleted) if shared and not _within(repo, shared, fork) else set()
+    return known - _has(repo, fork, removed, deleted) if known and fork else known
+
+
+def settle_previous(repo, state, cfg, base, ref):
+    """Learn from `ref`, where the next branch would start, what the user did with the last one. Returns a message while it still waits for review."""
+    now = git(repo, "rev-parse", ref + "^{commit}").strip()
+    accepted = state.setdefault("accepted", [])
+    for old in accepted:
+        paths = [":(literal)" + p for p in list(old["removed"]) + old["deleted"]]
+        # Whoever puts something back after a later night turns it down as well.
+        if _within(repo, old["at"], now) and not git_ok(repo, "diff", "--quiet", "--no-ext-diff", old["at"], now, "--", *paths):
+            state["rejected"].update(dict.fromkeys(_has(repo, now, old["removed"], old["deleted"]), old["branch"]))
     last = state["last"]
     if not last:
         return None
-    left = still_defined(repo, ref, last["removed"])
-    tip = branch_tip(repo, last["branch"])
-    if tip:
-        # The branch's own tip counts, so that dropping a commit before merging works.
-        accepted = git_ok(repo, "merge-base", "--is-ancestor", tip, ref) or _contains(repo, ref, tip)
-        accepted = accepted or bool(last["removed"]) and not left
-        closed = False
-        if not accepted and cfg["deliver"] == "pr":
+    removed, deleted = last["removed"], last.get("deleted", [])
+    branch = branch_tip(repo, last["branch"])
+    # The branch's own tip counts, so that dropping a commit before merging works.
+    tip = branch or last["tip"]
+    merged = git_ok(repo, "cat-file", "-e", tip + "^{commit}") and (_within(repo, tip, now) or _contains(repo, now, tip))
+    left = _has(repo, now, removed, deleted)
+    if not merged:
+        left |= _moved(repo, now, tip, removed) | _never_there(repo, now, tip, removed, deleted, base)
+    if branch:
+        waits, closed = not merged and bool(left or not _keys(removed, deleted)), False
+        if waits and cfg["deliver"] == "pr":
             seen = run(["gh", "pr", "view", last["branch"], "--json", "state", "--jq", ".state"], repo, 60)
             closed = seen.ok and seen.out.strip() in ("CLOSED", "MERGED")
-        if not accepted and not closed:
+        if waits and not closed:
             return "%s waits for your review. Merge it, or delete the branch to turn it down." % last["branch"]
         git(repo, "branch", "-d", last["branch"], check=False)
-    for name in left + [p for p in last.get("deleted", []) if git_ok(repo, "cat-file", "-e", "%s:%s" % (ref, p))]:
-        state["rejected"][name] = last["branch"]
+    state["rejected"].update(dict.fromkeys(sorted(left), last["branch"]))
+    names = {p: [n for n in names if "%s: %s" % (p, n) not in left] for p, names in removed.items()}
+    accepted.append({"branch": last["branch"], "at": now, "removed": {p: n for p, n in names.items() if n}, "deleted": [p for p in deleted if p not in left]})
+    state["accepted"] = [old for old in accepted if old["removed"] or old["deleted"]][-200:]
     state["last"] = None
     return None
 
@@ -71,8 +147,8 @@ def _contains(repo, ref, tip):
     """Is the whole change of `tip` in `ref`, for example after a squash merge? Then its reverse applies there."""
     code, fork = git(repo, "merge-base", ref, tip, check=False)
     patch = git(repo, "diff", "--binary", "--no-ext-diff", "--no-color", fork.strip(), tip) if code == 0 else ""
-    if not patch:
-        return code == 0
+    if not patch:  # it only takes back what a commit that is not in `ref` has added
+        return False
     index = home() / "index.tmp"
     env = dict(os.environ, GIT_INDEX_FILE=str(index))
     try:
@@ -145,7 +221,7 @@ def start(path, unattended=False):
     base, ref = base_ref(repo, cfg)
     if not git_ok(repo, "rev-parse", "--verify", "-q", ref + "^{commit}"):
         raise Stop("The branch %s does not exist or has no commits yet." % base)
-    waiting = settle_previous(repo, state, cfg, ref)
+    waiting = settle_previous(repo, state, cfg, base, ref)
     save(repo, state)
     if waiting:
         raise Stop(waiting)
@@ -165,11 +241,19 @@ def start(path, unattended=False):
     checkout.parent.mkdir(parents=True, exist_ok=True)
     session = {"repo": str(repo), "checkout": str(checkout), "branch": branch, "base": base, "start": tip, "name": name,
                "config": cfg, "unattended": unattended, "commits": [], "skipped": [], "languages": [],
-               "rejected": state["rejected"], "untracked": []}
+               "rejected": dict(state["rejected"]), "untracked": []}
+    for old in state["accepted"]:
+        if not _within(repo, old["at"], tip):  # removed in a commit that this one lacks, so do not remove it a second time
+            session["rejected"].update(dict.fromkeys(_has(repo, tip, old["removed"], old["deleted"]), old["branch"]))
     state["session"] = session
     save(repo, state)
     try:
         git(repo, *QUIET, "worktree", "add", "-q", "--no-track", "-b", branch, checkout, tip)
+        if ref != base:  # a teammate can have protected something that is not pulled yet, or changed the checks along with the code
+            newer, own, fork = project_config(checkout), ".nightprune.json", _fork(repo, base, tip)
+            if git_ok(repo, "cat-file", "-e", "%s:%s" % (fork, own)) and git_ok(repo, "diff", "--quiet", fork, "--", own):
+                cfg.update({k: newer[k] for k in ("checks", "setup", "copy")})
+            cfg["keep"] = list(dict.fromkeys(cfg["keep"] + newer["keep"]))
         _prepare(repo, session)
     except BaseException:
         abort(repo)
@@ -195,15 +279,9 @@ def _prepare(repo, session):
     session["lines_before"] = Tree(checkout).lines()
     found = checks.configured(cfg, checkout, repo)
     log("running %d checks twice on the untouched code" % len(found))
-    baseline = checks.run_all(found, checkout, cfg["check_timeout"])
-    git(checkout, "checkout", "-q", "--", ".")
-    # Again, because a check that fails the second time, for example on its own output, would later blame every change.
-    for i, r in enumerate(baseline):
-        again = checks.run_check(found[i], checkout, cfg["check_timeout"]) if r["ok"] else r
-        if not again["ok"] and r["ok"]:
-            baseline[i] = dict(again, note="It passes in a fresh checkout and fails when it runs again.")
-    session["baseline"] = baseline
-    session["checks"] = [dict(c, tests=r["tests"]) for c, r in zip(found, baseline) if r["ok"]]
+    baseline, written = checks.baseline(found, checkout, cfg["check_timeout"])
+    session["baseline"], session["rewritten"] = baseline, sorted(written)
+    session["checks"] = [dict(c, tests=r["tests"], unsteady=not r["ok"]) for c, r in zip(found, baseline) if r["ok"] or r.get("unsteady")]
     session["failed_gates"] = [c["name"] for c, r in zip(found, baseline) if not r["ok"] and c["kind"] != "lint"]
     session["output_before"] = checks.output_size(checkout)
     git(checkout, "checkout", "-q", "--", ".")
@@ -215,8 +293,8 @@ def _prepare(repo, session):
 
 
 def gates(session):
-    """Checks that can judge a change. A linter alone cannot."""
-    return [c for c in session["checks"] if c["kind"] != "lint"]
+    """Checks whose pass says that a change is good. A linter alone cannot say that, and neither can an unsteady test."""
+    return [c for c in session["checks"] if c["kind"] != "lint" and not c.get("unsteady")]
 
 
 def why_report_only(session):
@@ -253,7 +331,7 @@ def read_ledger(checkout):
     return notes, []
 
 
-def commit(repo, message=None, allow=()):
+def commit(repo, message=None, allow=(), again=False):
     """Verify the edits and commit them. Returns {"ok", "problems"}.
 
     After a rejection the edits and the notes file stay, and files the notes deleted are back."""
@@ -302,7 +380,15 @@ def commit(repo, message=None, allow=()):
         git(checkout, "add", "--", *sorted(new_files))
     added, removed = guard.counts(checkout)
     edits = guard.changed(checkout)
-    results = checks.run_all(session["checks"], checkout, cfg["check_timeout"], stop_early=True)
+    edited = [p for p, s in edits.items() if s != "D"]
+    for path in edited:  # newer than anything a failed check has left, so that make does not take that for finished
+        if not (Path(checkout) / path).is_symlink():
+            os.utime(str(Path(checkout) / path))
+    git(checkout, "update-index", "-q", "--refresh", check=False)  # some git commands look only at the time
+    results = checks.judge(session["checks"], checkout, cfg["check_timeout"])
+    # `lint --fix` can repair an edit on disk. Then the tests pass for code that is not what gets committed.
+    fixed = checks.rewritten(checkout) & set(edited) - set(session.get("rewritten") or [])
+    fixed = {p: (Path(checkout) / p).read_bytes() for p in fixed if (Path(checkout) / p).is_file()}
     git(checkout, "checkout", "-q", "--", ".")  # drop whatever the checks wrote to tracked files
     session["untracked"] = sorted(guard.untracked(checkout))
     for check, r in zip(session["checks"], results):
@@ -310,11 +396,22 @@ def commit(repo, message=None, allow=()):
             r.update(ok=False, note="Only %d tests ran; there were %d before." % (r["tests"], check["tests"]))
     failed = [r for r in results if not r["ok"]]
     if failed:
-        return reject(["Check `%s` fails after this change. %s\n%s" % (r["name"], r["note"], r["output"]) for r in failed])
+        shaky = {c["name"] for c in session["checks"] if c.get("unsteady")}
+        return reject(["Check `%s` fails after this change. %s%s\n%s" % (
+            r["name"], r["note"], "It also failed in one of three runs before any change, so the change may be innocent." if r["name"] in shaky else "",
+            r["output"]) for r in failed])
+    if fixed:
+        for path, raw in fixed.items():
+            (Path(checkout) / path).write_bytes(raw)
+        told = ["%s: a check rewrote this file while it ran. Its version is in place now." % p for p in sorted(fixed)]
+        rejected = reject(told)
+        if again:
+            return rejected
+        done = commit(repo, message, allow, again=True)  # with that version, so that the checks see what gets committed
+        return done if done["ok"] else dict(done, problems=done["problems"] + told)
     for check, r in zip(session["checks"], results):
         check["tests"] = r["tests"]
     session["output_after"] = checks.output_size(checkout)
-    edited = [p for p, s in edits.items() if s != "D"]
     silent, untried = checks.prove(gates(session), checkout, edited, cfg["check_timeout"], cfg["proof_budget"])
     git(checkout, "checkout", "-q", "--", ".")
 
@@ -394,7 +491,7 @@ def finish(repo, leads=(), notes=()):
 
 def _deliver(repo, session, tip, report):
     branch, base, how = session["branch"], session["base"], session["config"]["deliver"]
-    review = "Review: git -C \"%s\" diff %s...%s" % (repo, base, branch)
+    review = "Review: git -C \"%s\" diff %s...%s" % (repo, session["start"][:10], branch)
     if how == "pr":
         pushed = run(["git", "push", "-q", "-u", "origin", branch], repo, 300)
         if pushed.ok:
@@ -458,10 +555,11 @@ def write_report(session, leads, outcome, notes=(), public=False):
         before, after = session.get("output_before"), session.get("output_after")
         if before and after:
             out += ["- Build output: %.1f KB before, %.1f KB after" % (before / 1024, after / 1024)]
-        out += ["- Checks that passed after every commit: " + ", ".join(c["name"] for c in session["checks"]), ""]
+        out += ["- Checks that passed after every commit: " + ", ".join(
+            c["name"] + (" (unsteady: before any change, it failed in one of three runs)" if c.get("unsteady") else "") for c in session["checks"]), ""]
         named = {n: files for c in commits for n, files in c["named"].items()}
         if named:
-            out += ["## Names that other files still contain", "", "Nothing defines them any more. They may mean something else there:", ""]
+            out += ["## Names that other files still contain", "", "They may mean something else there:", ""]
             out += ["- `%s`: %s" % (n, ", ".join("`%s`" % f for f in files[:5])) for n, files in sorted(named.items())] + [""]
         for key, title in (("unproven", "No check noticed when these files were broken on purpose:"),
                            ("untried", "There was no time to test whether a check covers these files:")):
@@ -476,13 +574,16 @@ def write_report(session, leads, outcome, notes=(), public=False):
         for c in commits:
             out += ["### %s %s (-%d +%d)" % (c["commit"][:7], c["message"].splitlines()[0], c["removed"], c["added"]), ""]
             out += [_item(i) for i in c["changes"]] + [""]
-    failed = [r for r in session["baseline"] if not r["ok"]]
-    if failed:
-        out += ["## Checks that already failed before any change", "",
-                "They were not used. They ran in a fresh checkout without the files that git ignores. If one of those is missing, name it under `copy` or add a `setup` command in `.nightprune.json`.", ""]
+    for title, text, failed in (
+            ("Checks that already failed before any change",
+             "They were not used. They ran in a fresh checkout without the files that git ignores. If one of those is missing, name it under `copy` or add a `setup` command in `.nightprune.json`.",
+             [r for r in session["baseline"] if not r["ok"] and not r.get("unsteady")]),
+            ("Unsteady checks", "They could turn a change down, but not show that one is good.", [r for r in session["baseline"] if r.get("unsteady") and not commits])):
+        if failed:
+            out += ["## " + title, "", text, ""]
         for r in failed:
             out += ["- `%s` %s" % (r["name"], r["note"])]
-            out += ["      " + l for l in checks.tail(r["output"], 5, 600).splitlines()] if not public else []
+            out += ["      " + l for l in checks.tail(r["output"], 15, 1500).splitlines()] if not public else []
         out += [""]
     if session["skipped"]:
         out += ["## Left alone", ""] + [_item(i) for i in session["skipped"]] + [""]

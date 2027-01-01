@@ -88,6 +88,53 @@ class Case(unittest.TestCase):
 
 
 class SessionTest(Case):
+    def test_a_large_source_file_counts_like_any_other(self):
+        rows = "ROWS = [\n%s]\n" % "".join("    'street_%d',\n" % i for i in range(60000))
+        self.assertGreater(len(rows), 1000000)
+        self.write("rows.py", rows + "\n\ndef first_row():\n    return ROWS[0]\n\n\ndef row_count():\n    return never_called(1)\n")
+        self.commit("rows")
+        self.start()
+        self.cut("first_row", path="rows.py")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        self.cut("never_called")
+        self.assertIn("`never_called` is still used in rows.py", session.commit(self.repo)["problems"][0])
+
+    def test_a_file_too_large_to_read_stays(self):
+        self.write("bundle.py", "x = '%s'\ny = 1\n" % ("a" * 1100000))
+        self.commit("bundle")
+        self.start()
+        self.write("bundle.py", "x = '%s'\n" % ("a" * 1100000), self.tree)
+        self.assertEqual(session.commit(self.repo)["problems"], ["bundle.py: cannot be read as text or is too large to judge, so it stays as it is."])
+
+    def test_a_copy_replaced_by_a_renamed_import(self):
+        self.write("sums.py", "def plus(a, b):\n    c = a + b\n    return c\n\n\ndef three():\n    return plus(1, 2)\n")
+        self.commit("sums")
+        self.start()
+        self.write("sums.py", "from calc import add as plus\n\n\ndef three():\n    return plus(1, 2)\n", self.tree)
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_a_renamed_import_that_was_there_before(self):
+        text = "from app.fast import add as plus\n\n\ndef plus(a, b):\n    c = a + b\n    return c\n\n\ndef three():\n    return plus(1, 2)\n"
+        self.write("app/sums.py", text)
+        self.commit("sums")
+        self.start()
+        self.cut("plus", path="app/sums.py")
+        self.assertIn("`plus` is still used in app/sums.py", session.commit(self.repo)["problems"][0])
+
+    def test_a_large_file_is_no_home_for_a_name(self):
+        """It can be a bundle, in any folder. What it loads by name counts all the same."""
+        rows = "ROWS = [\n%s]\n" % "".join("    'street_%d',\n" % i for i in range(60000))
+        self.write("public/all.py", rows + "\n\ndef never_called(a):\n    return ROWS[a]\n\n\nPAGES = {'reports': 1}\n")
+        self.write("app.py", "from calc import never_called\n")
+        self.write("reports.py", "x = 1\n")
+        self.commit("bundle")
+        self.start()
+        self.cut("never_called")
+        self.write(session.LEDGER, json.dumps({"delete": ["reports.py"]}), self.tree)
+        problems = "\n".join(session.commit(self.repo)["problems"])
+        self.assertIn("`never_called` is still used in app.py", problems)
+        self.assertIn("reports.py: deleted, but its name still appears in public/all.py", problems)
+
     def test_dead_code_lands_on_its_own_branch(self):
         s = self.start()
         self.assertEqual(s["languages"], ["python"])
@@ -272,6 +319,333 @@ class DeliveryTest(Case):
         self.commit("later")
         self.start()
 
+    def publish(self):
+        """Give the project a server, as a team has one."""
+        server = self.tmp / "server.git"
+        self.git("init", "-q", "--bare", str(server))
+        self.git("remote", "add", "origin", str(server))
+        self.git("push", "-q", "-u", "origin", "main")
+
+    def test_a_merge_on_the_server_counts_before_the_user_pulls(self):
+        self.publish()
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        branch = session.load(self.repo)["last"]["branch"]
+        old = self.git("rev-parse", "main")
+        self.git("merge", "-q", "--squash", branch)
+        self.commit("squashed")
+        merged = self.git("rev-parse", "main")
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", old)
+        self.git("update-ref", "refs/remotes/origin/main", old)  # nothing here knows about the merge yet
+        self.git("branch", "-m", branch, "Archive/" + branch)
+        s = self.start()
+        self.assertEqual((s["start"], s["rejected"]), (merged, {}))
+        self.assertEqual(self.git("rev-parse", "main", "origin/main").split(), [old, old])  # the user's own view stays
+        self.cut("other_dead")
+        session.commit(self.repo)
+        self.assertIn(" diff %s...nightprune/" % merged[:10], session.finish(self.repo)[1])
+
+    def test_a_merge_on_the_server_next_to_local_commits(self):
+        """The next branch starts from the local main, which still has the code. It must not remove the same again."""
+        self.publish()
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        branch, old = session.load(self.repo)["last"]["branch"], self.git("rev-parse", "main")
+        self.git("merge", "-q", "--squash", branch)
+        self.commit("squashed")
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", old)
+        self.git("branch", "-D", branch)
+        self.write("mine.txt", "not pushed\n")
+        self.commit("mine")
+        s = self.start()
+        self.assertEqual((s["start"], set(s["rejected"])), (self.git("rev-parse", "main"), {"calc.py: never_called"}))
+
+    def test_local_commits_and_an_unreachable_server(self):
+        self.publish()
+        self.write("more.py", "x = 1\n")
+        self.commit("not pushed")
+        self.assertEqual(self.start()["start"], self.git("rev-parse", "main"))
+        session.abort(self.repo)
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        self.assertEqual(self.start()["start"], self.git("rev-parse", "origin/main"))  # what was fetched last is still newer
+
+    def behind(self, path, text, **settings):
+        """The server has one more commit than the user, with a change to `path`."""
+        self.configure(**settings)
+        self.publish()
+        self.write(path, text)
+        self.commit("by a teammate")
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        return self.git("rev-parse", "main"), self.git("rev-parse", "origin/main")
+
+    def test_a_user_who_is_behind_the_server(self):
+        """The old local state lacks the file, which does not mean that the user removed the function."""
+        self.behind("extra.py", "def extra_one():\n    return 1\n\n\nx = 1\n")
+        self.start()
+        self.cut("extra_one", path="extra.py")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        session.finish(self.repo)
+        with self.assertRaisesRegex(core.Stop, "waits for your review"):
+            self.start()
+        self.git("branch", "-D", session.load(self.repo)["last"]["branch"])
+        self.assertEqual(set(self.start()["rejected"]), {"extra.py: extra_one"})
+        session.abort(self.repo)
+
+    def test_a_merge_that_the_server_has_undone(self):
+        self.publish()
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        self.git("merge", "-q", "--ff-only", session.load(self.repo)["last"]["branch"])
+        self.git("revert", "--no-edit", "HEAD")
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.assertEqual(set(self.start()["rejected"]), {"calc.py: never_called"})
+
+    def test_an_import_that_may_mean_the_edited_file_is_left_to_the_user(self):
+        for path in ("lib/app/rows.py", "other.py"):
+            self.write(path, "def street_rows():\n    return 1\n\n\nx = 1\n")
+        self.write("main.py", "from app.rows import street_rows\n")
+        self.configure(deliver="merge")
+        self.start()
+        self.cut("street_rows", path="lib/app/rows.py")
+        self.assertEqual(session.commit(self.repo, allow=("unchecked",))["problems"], [])
+        report, outcome = session.finish(self.repo)
+        self.assertIn("Not merged", outcome)
+        self.assertIn("- `street_rows`: `main.py`", report.read_text(encoding="utf-8"))
+
+    def test_a_revert_after_a_later_night(self):
+        self.configure(deliver="merge")
+        for name in ("never_called", "other_dead"):
+            self.start()
+            self.cut(name)
+            self.assertEqual(session.commit(self.repo)["problems"], [])
+            self.assertIn("Merged into main", session.finish(self.repo)[1])
+        self.git("revert", "--no-edit", "HEAD", "HEAD~1")
+        self.assertEqual(set(self.start()["rejected"]), {"calc.py: never_called", "calc.py: other_dead"})
+        session.abort(self.repo)
+        self.assertEqual(set(self.start()["rejected"]), {"calc.py: never_called", "calc.py: other_dead"})
+
+    def test_a_deleted_file_that_came_back_later(self):
+        self.write("one.py", "x = 1\n")
+        self.configure()
+        self.start()
+        self.write(session.LEDGER, json.dumps({"delete": ["one.py"]}), self.tree)
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        session.finish(self.repo)
+        self.git("merge", "-q", "--ff-only", session.load(self.repo)["last"]["branch"])
+        self.assertEqual(self.start()["rejected"], {})
+        session.abort(self.repo)
+        self.write("one.py", "x = 2\n")
+        self.commit("still needed")
+        self.assertEqual(set(self.start()["rejected"]), {"one.py", "one.py: x"})
+
+    def test_a_merge_into_a_state_without_the_start(self):
+        """The user merges without pulling first, so the local main never had the commit the session started from."""
+        self.behind("extra.py", "x = 1\n")
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        branch = session.load(self.repo)["last"]["branch"]
+        self.git("merge", "-q", "--squash", branch)
+        self.commit("squashed here")
+        state = session.load(self.repo)
+        for gone in (False, True):
+            session.save(self.repo, json.loads(json.dumps(state)))
+            if gone:
+                self.git("branch", "-D", branch)
+            self.assertEqual(self.start()["rejected"], {})
+            session.abort(self.repo)
+
+    def test_a_commit_taken_without_pulling_first(self):
+        self.behind("extra.py", "x = 1\n")
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        branch = session.load(self.repo)["last"]["branch"]
+        self.git("cherry-pick", branch)
+        self.git("branch", "-D", branch)
+        self.assertEqual(self.start()["rejected"], {})
+
+    def test_both_sides_have_commits_of_their_own(self):
+        """Each state lacks something that nobody removed there, and together the branch changes nothing in one of them."""
+        self.behind("extra.py", "def fresh_dead():\n    return 1\n", deliver="pr")
+        self.write("local.txt", "not pushed\n")
+        self.commit("local")
+        self.start()
+        self.write(session.LEDGER, json.dumps({"delete": ["extra.py"]}), self.tree)
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        session.finish(self.repo)
+        with self.assertRaisesRegex(core.Stop, "waits for your review"):
+            self.start()
+        self.git("branch", "-D", session.load(self.repo)["last"]["branch"])
+        self.assertIn("extra.py: fresh_dead", self.start()["rejected"])
+
+    def test_a_squash_merge_of_a_start_that_only_the_user_has(self):
+        self.publish()
+        self.write("local.txt", "not pushed\n")
+        self.commit("local")
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        self.git("checkout", "-q", "-b", "server", "origin/main")
+        self.git("merge", "-q", "--squash", session.load(self.repo)["last"]["branch"])
+        self.commit("squashed on the server")
+        self.git("push", "-q", "origin", "server:main")
+        self.git("checkout", "-q", "main")
+        with self.assertRaisesRegex(core.Stop, "waits for your review"):  # the next branch would start from the local main, which still has the code
+            self.start()
+        self.git("pull", "-q", "--no-rebase", "--no-edit", "origin", "main")
+        self.assertEqual(self.start()["rejected"], {})
+
+    def test_commits_that_were_rewritten_after_the_merge(self):
+        """The dead function came with a commit that was not pushed yet, and a rebase gave that commit another id."""
+        self.publish()
+        self.write("report.py", "def total():\n    return 1\n\n\ndef old_total():\n    return 2\n")
+        self.write("tests/test_report.py", "import unittest\nfrom report import total\n\n\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertTrue(total())\n")
+        self.configure(deliver="merge")
+        self.start()
+        self.cut("old_total", path="report.py")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        self.assertIn("Merged into main", session.finish(self.repo)[1])
+        self.git("reset", "-q", "--soft", "origin/main")
+        self.write("report.py", "def total():\n    return 3\n")
+        self.commit("all of it")
+        self.assertEqual(self.start()["rejected"], {})
+
+    def test_a_cleaned_file_that_moved_later(self):
+        for move in (["mv", "calc.py", "sums.py"], ["rm", "-q", "calc.py"]):
+            self.start()
+            self.cut("never_called")
+            session.commit(self.repo)
+            session.finish(self.repo)
+            self.git("merge", "-q", "--squash", session.load(self.repo)["last"]["branch"])
+            self.commit("squashed")
+            self.git(*move)
+            self.commit("move")
+            self.assertEqual(self.start()["rejected"], {})
+            session.abort(self.repo)
+            self.git("reset", "-q", "--hard", "HEAD~2")
+            core.state_path(self.repo).unlink()
+
+    def test_the_start_goes_back_to_the_local_state(self):
+        self.publish()
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        branch, old = session.load(self.repo)["last"]["branch"], self.git("rev-parse", "main")
+        self.git("merge", "-q", "--squash", branch)
+        self.commit("squashed")
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", old)
+        self.git("branch", "-D", branch)
+        self.assertEqual(self.start()["rejected"], {})
+        session.abort(self.repo)
+        self.write("mine.txt", "not pushed\n")
+        self.commit("mine")
+        self.assertEqual(set(self.start()["rejected"]), {"calc.py: never_called"})  # in this session only
+        self.assertEqual(session.load(self.repo)["rejected"], {})
+
+    def test_checks_that_a_teammate_has_changed(self):
+        newer = {"checks": ['"%s" -m unittest discover -s tests' % sys.executable], "setup": "git --version"}
+        self.behind(".nightprune.json", json.dumps(newer), checks=["gone"])
+        s = self.start()
+        self.assertEqual((s["editable"], s["config"]["setup"]), (True, "git --version"))
+        session.abort(self.repo)
+        self.write(".nightprune.json", json.dumps({"checks": ["mine"]}))  # the user's own edit wins
+        self.assertEqual(self.start()["config"]["checks"], ["mine"])
+
+    def test_settings_that_are_not_pushed_yet(self):
+        mine = ['"%s" -m unittest discover -s tests' % sys.executable]
+        self.publish()
+        self.configure(deliver="pr", checks=mine)
+        s = self.start()
+        self.assertEqual((s["start"], s["config"]["checks"]), (self.git("rev-parse", "origin/main"), mine))
+        session.abort(self.repo)
+        self.git("push", "-q", "origin", "main")
+        mine.append("git --version")
+        self.configure(deliver="pr", checks=mine)
+        self.assertEqual(self.start()["config"]["checks"], mine)
+
+    def test_a_file_that_moved_was_not_cleaned(self):
+        self.configure()
+        self.publish()
+        self.start()
+        self.cut("never_called")
+        session.commit(self.repo)
+        session.finish(self.repo)
+        self.git("mv", "calc.py", "sums.py")
+        self.write("tests/test_calc.py", TEST.replace("calc", "sums"))
+        self.commit("better name")
+        with self.assertRaisesRegex(core.Stop, "waits for your review"):
+            self.start()
+
+    def test_a_commit_that_the_server_has_dropped(self):
+        for how in ("pr", "branch"):
+            self.configure(deliver=how)
+            if how == "pr":
+                self.publish()
+            self.git("push", "-q", "origin", "main")
+            good = self.git("rev-parse", "main")
+            self.write("oops.txt", "a secret\n")
+            self.commit("oops")
+            self.git("push", "-q", "origin", "main")  # origin/main is here now
+            self.git("reset", "-q", "--hard", good)
+            subprocess.run(["git", "-C", str(self.tmp / "server.git"), "update-ref", "refs/heads/main", good], check=True)
+            self.assertEqual(self.start()["start"], good, how)
+            session.abort(self.repo)
+            self.git("update-ref", "refs/remotes/origin/main", good)
+
+    def test_pull_requests_start_from_the_server(self):
+        """Even when packages changed there, because that is where they get merged."""
+        server = self.behind("web/package-lock.json", "{}", deliver="pr")[1]
+        self.assertEqual(self.start()["start"], server)
+
+    def test_a_session_from_before_an_update(self):
+        self.start()
+        state = session.load(self.repo)
+        del state["session"]["rewritten"]
+        session.save(self.repo, state)
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_a_use_that_is_only_on_the_server(self):
+        self.configure()
+        self.publish()
+        self.write("page.py", "from calc import never_called\n")
+        self.write("web/package-lock.json", "{}")
+        self.commit("by a teammate")
+        self.git("push", "-q", str(self.tmp / "server.git"), "main")  # by its path, which leaves origin/main alone
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.assertEqual(self.start()["start"], self.git("rev-parse", "main"))
+        self.cut("never_called")
+        self.assertIn("unfinished work (newer commits of main on origin)", session.commit(self.repo)["problems"][0])
+
+    def test_packages_that_are_not_installed_here(self):
+        local, server = self.behind("web/package-lock.json", "{}")
+        self.assertEqual(self.start()["start"], local)
+        session.abort(self.repo)
+        self.write(".nightprune.json", json.dumps({"setup": "git --version"}))
+        self.assertEqual(self.start()["start"], server)
+
+    def test_a_teammate_protects_a_name(self):
+        self.behind(".nightprune.json", json.dumps({"keep": ["never_called"]}), keep=["other_dead"])
+        self.assertEqual(self.start()["config"]["keep"], ["other_dead", "never_called"])
+
     def test_a_refusal_holds_for_that_file_only(self):
         for name in ("one.py", "two.py"):
             self.write(name, "def factory():\n    return '%s'\n" % name)
@@ -292,6 +666,224 @@ class DeliveryTest(Case):
         self.assertFalse(s["editable"])
         self.assertIn("fails when it runs again", s["baseline"][0]["note"])
 
+    def unsteady(self, *failing):
+        """A check that fails in the given runs."""
+        runs = self.tmp / "runs"
+        runs.write_text("")
+        self.write("check.py", "import sys, pathlib\nruns = pathlib.Path(sys.argv[1])\n"
+                               "runs.write_text(runs.read_text() + 'x')\nsys.exit(len(runs.read_text()) in %r)\n" % (failing,))
+        self.configure(checks=['"%s" check.py "%s"' % (sys.executable, runs)])
+
+    def test_a_check_that_fails_once_only_judges(self):
+        for run in (1, 2):
+            self.unsteady(run)
+            s = self.start()
+            self.assertEqual([c["unsteady"] for c in s["checks"]], [True], run)
+            self.assertFalse(s["editable"])  # nothing else would notice a mistake
+            self.assertEqual(s["failed_gates"], [s["checks"][0]["name"]])  # so that nothing is merged without the user
+            session.abort(self.repo)
+            self.git("reset", "-q", "--hard", "HEAD~1")
+
+    def test_a_check_that_fails_twice_is_not_used(self):
+        for failing in ((1, 2), (1, 3), (2, 3)):
+            self.unsteady(*failing)
+            self.assertEqual(self.start()["checks"], [], failing)
+            session.abort(self.repo)
+            self.git("reset", "-q", "--hard", "HEAD~1")
+
+    def test_an_unsteady_check_can_turn_a_change_down(self):
+        self.write("check.py", "import calc, pathlib, sys\nruns = pathlib.Path(sys.argv[1])\nruns.write_text(runs.read_text() + 'x')\n"
+                               "calc.never_called\nsys.exit(len(runs.read_text()) == 1)\n")
+        (self.tmp / "runs").write_text("")
+        self.configure(checks=['"%s" check.py "%s"' % (sys.executable, self.tmp / "runs"), '"%s" -m unittest discover -s tests' % sys.executable])
+        s = self.start()
+        self.assertEqual([c["unsteady"] for c in s["checks"]], [True, False])
+        self.assertEqual(s["languages"], ["python"])
+        self.cut("never_called")
+        self.assertIn("It also failed in one of three runs", session.commit(self.repo)["problems"][0])
+        self.git("-C", str(self.tree), "checkout", "-q", "--", ".")
+        self.cut("other_dead")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        report = session.finish(self.repo)[0].read_text(encoding="utf-8")
+        self.assertIn("(unsteady: before any change, it failed in one of three runs)", report)
+        self.assertNotIn("Checks that already failed", report)
+
+    def test_a_project_with_only_an_unsteady_check(self):
+        self.unsteady(1)
+        self.write("check.py", (self.repo / "check.py").read_text().replace("sys.exit(", "print('no answer from the port')\nsys.exit("))
+        self.commit("say why")
+        self.start()
+        report = session.finish(self.repo)[0].read_text(encoding="utf-8")
+        self.assertIn("## Unsteady checks", report)
+        self.assertNotIn("They were not used", report)
+        self.assertIn("It failed in one of three runs.", report)
+        self.assertIn("no answer from the port", report)
+
+    def test_a_check_that_repairs_the_edit(self):
+        """What the tests see has to be what gets committed."""
+        for unsteady in (False, True):
+            runs = self.tmp / "runs"
+            runs.write_text("")
+            self.write("calc.py", "import math\n\n\ndef add(a, b):\n    return a + b + 0 * math.floor(1)\n\n\ndef never_called(a):\n    return a\n")
+            self.write("fix.py", "import pathlib, sys\nruns, calc = pathlib.Path(sys.argv[1]), pathlib.Path('calc.py')\nruns.write_text(runs.read_text() + 'x')\n"
+                                 "text = calc.read_text()\ncalc.write_text(text if 'import math' in text else 'import math\\n' + text)\nsys.exit(%r and len(runs.read_text()) == 1)\n" % unsteady)
+            tests = '"%s" -m unittest discover -s tests' % sys.executable
+            self.configure(checks=[{"name": "lint --fix", "kind": "lint", "cmd": '"%s" fix.py "%s"' % (sys.executable, runs)}, tests])
+            self.assertEqual([c["unsteady"] for c in self.start()["checks"]], [unsteady, False])
+            self.write("calc.py", (self.tree / "calc.py").read_text().replace("import math\n\n\n", ""), self.tree)
+            self.assertEqual(session.commit(self.repo)["problems"], [])
+            self.assertIn("import math", self.git("show", session.load(self.repo)["session"]["branch"] + ":calc.py"))
+            session.abort(self.repo)
+
+    def test_a_check_that_undoes_the_edit(self):
+        self.write("fix.py", "import pathlib\ncalc = pathlib.Path('calc.py')\ntext = calc.read_text()\n"
+                             "calc.write_text(text if 'never_' in text else text + '\\n\\ndef never_' + 'called():\\n    return [\\n' + 9 * '        0,\\n' + '    ]\\n')\n")
+        self.configure(checks=[{"name": "fix", "kind": "lint", "cmd": '"%s" fix.py' % sys.executable}, '"%s" -m unittest discover -s tests' % sys.executable])
+        self.start()
+        self.cut("never_called")
+        problems = session.commit(self.repo)["problems"]
+        self.assertIn("It has to shrink the code", problems[0])
+        self.assertIn("calc.py: a check rewrote this file while it ran", problems[-1])
+
+    def test_tracked_output_stays_as_it_is(self):
+        """Parts of it can be new files or source maps, and half of it is worse than output that is behind."""
+        self.write("lib/calc.py", CALC)
+        self.write("build.py", "import shutil\nshutil.copyfile('calc.py', 'lib/calc.py')\nopen('lib/chunk.py', 'w').close()\n")
+        self.configure(checks=['"%s" build.py' % sys.executable, '"%s" -m unittest discover -s tests' % sys.executable])
+        self.start()
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        self.assertEqual(self.git("diff", "--name-only", "main", session.load(self.repo)["session"]["branch"]), "calc.py")
+
+    def test_an_unformatted_file_and_a_look_at_the_difference(self):
+        """The difference is there before any change, so it must not count against one."""
+        self.write("old.py", "x = 1 \n")
+        self.write("fmt.py", "import pathlib, sys\nold = pathlib.Path('old.py')\ntext = old.read_text()\n"
+                             "if sys.argv[1:] == ['--check']:\n    sys.exit(' \\n' in text)\nold.write_text(text.replace(' \\n', '\\n'))\n")
+        self.configure(checks=['"%s" fmt.py --check' % sys.executable, '"%s" fmt.py' % sys.executable, "git diff --exit-code", '"%s" -m unittest discover -s tests' % sys.executable])
+        self.assertEqual([c["name"][-8:] for c in self.start()["checks"]], ['" fmt.py', "-s tests"])
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_a_check_that_looks_at_file_times(self):
+        self.configure(checks=["git diff-files --quiet", '"%s" -m unittest discover -s tests' % sys.executable])
+        self.start()
+        self.cut("never_called")
+        os.utime(str(self.tree / "calc.py"), (1, 1))
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_a_test_that_reads_ignored_output_of_a_later_build(self):
+        """It fails in a fresh checkout, and the build starts by deleting what it has made."""
+        self.write(".gitignore", "out\n")
+        self.write("build.py", "import os, shutil\nshutil.rmtree('out', ignore_errors=True)\nimport calc\nos.mkdir('out')\nshutil.copyfile('calc.py', 'out/calc.py')\n")
+        self.write("try.py", "import sys\nsys.path.insert(0, 'out')\nsys.dont_write_bytecode = True\nimport os\nos.stat('out')\nimport calc\ncalc.add\n")
+        self.configure(checks=['"%s" -B %s.py' % (sys.executable, n) for n in ("try", "build")])
+        self.assertEqual([c["unsteady"] for c in self.start()["checks"]], [True, False])
+        for name in ("never_called", "other_dead"):
+            self.cut(name)
+            self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def formatted(self, text, *checks):
+        self.write("calc.py", text)
+        self.write("fmt.py", "import pathlib, sys\ncalc = pathlib.Path('calc.py')\ntext = calc.read_text()\nclean = text.replace(' \\n', '\\n')\n"
+                             "if sys.argv[1:] == ['--check']:\n    sys.exit(text != clean)\ncalc.write_text(clean)\n")
+        self.configure(checks=[c.replace("python", '"%s"' % sys.executable) for c in checks + ("python -m unittest discover -s tests",)])
+        self.start()
+        self.write("calc.py", text[:text.index("def other_dead")] + "DONE = 1 \n", self.tree)
+        return session.commit(self.repo)["problems"]
+
+    def test_a_formatter_and_then_a_look_at_the_difference(self):
+        self.assertIn("git diff --exit-code` fails", self.formatted(CALC, "python fmt.py", "git diff --exit-code")[0])
+
+    def test_a_formatter_on_code_that_was_never_formatted(self):
+        self.assertEqual(self.formatted(CALC.replace("a + b", "a + b "), "python fmt.py", "python fmt.py --check"), [])
+
+    def test_a_linter_that_also_writes_generated_code(self):
+        self.write("names.py", "NAMES = []\n")
+        self.write("gen.py", "import pathlib\npathlib.Path('names.py').write_text('NAMES = %r\\n' % pathlib.Path('calc.py').read_text().count('def '))\n")
+        self.write("tests/test_names.py", "import unittest\nfrom names import NAMES\n\n\nclass T(unittest.TestCase):\n    def test_names(self):\n        self.assertTrue(NAMES)\n")
+        self.configure(checks=[{"name": "check", "kind": "lint", "cmd": '"%s" gen.py' % sys.executable}, '"%s" -m unittest discover -s tests' % sys.executable])
+        self.assertTrue(self.start()["editable"])
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_a_test_that_reads_what_a_later_build_writes(self):
+        """It fails in a fresh checkout, so it must not judge the changes, which are checked in the same order."""
+        self.write("dist/calc.py", "old = 1\n")
+        self.write("build.py", "import shutil, calc\nshutil.copyfile('calc.py', 'dist/calc.py')\n")
+        self.write("try.py", "import sys\nsys.path.insert(0, 'dist')\nsys.dont_write_bytecode = True\nimport calc\ncalc.add\n")
+        self.configure(checks=['"%s" -B %s.py' % (sys.executable, n) for n in ("try", "build")])
+        self.assertEqual([c["name"][-8:] for c in self.start()["checks"]], ["build.py"])
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_an_unsteady_build_still_comes_before_its_test(self):
+        """The test reads what the build makes of the code, and one of them cleans up afterwards."""
+        runs = self.tmp / "runs"
+        self.write(".gitignore", "out\n")
+        self.write("build.py", "import os, pathlib, shutil, sys\nruns = pathlib.Path(sys.argv[1])\nruns.write_text(runs.read_text() + 'x')\n"
+                               "os.makedirs('out', exist_ok=True)\nshutil.copyfile('calc.py', 'out/calc.py')\nsys.exit(len(runs.read_text()) == 2)\n")
+        for clean in ("", "import shutil\nshutil.rmtree('out')\n"):
+            runs.write_text("")
+            self.write("try.py", "import sys\nsys.path.insert(0, 'out')\nsys.dont_write_bytecode = True\nimport calc\ncalc.never_called\n" + clean)
+            self.configure(checks=[{"name": "build", "kind": "build", "cmd": '"%s" build.py "%s"' % (sys.executable, runs)}, '"%s" try.py' % sys.executable,
+                                   '"%s" -m unittest discover -s tests' % sys.executable])
+            self.assertEqual([c["unsteady"] for c in self.start()["checks"]], [True, False, False])
+            self.cut("never_called")
+            self.assertIn("try.py` fails after this change", session.commit(self.repo)["problems"][0])
+            self.git("-C", str(self.tree), "checkout", "-q", "--", ".")
+            self.cut("other_dead")
+            self.assertEqual(session.commit(self.repo)["problems"], [])
+            session.abort(self.repo)
+
+    def test_the_same_bad_edit_again(self):
+        """make takes the target that a failed recipe has left for finished."""
+        self.write(".gitignore", "done\n")
+        self.write("make.py", "import os, subprocess, sys\n"
+                              "if not os.path.exists('done') or os.stat('done').st_mtime_ns < os.stat('calc.py').st_mtime_ns:\n    open('done', 'w').close()\n"
+                              "    sys.exit(subprocess.call([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], stderr=subprocess.DEVNULL))\n")
+        self.configure(checks=['"%s" make.py' % sys.executable])
+        self.start()
+        self.write("calc.py", CALC.replace("return a + b", "return a"), self.tree)
+        for _ in range(3):
+            self.assertIn("make.py` fails after this change", session.commit(self.repo)["problems"][0])
+
+    def test_a_check_that_passed_only_with_help(self):
+        """The build fails once, so nobody can rely on what it leaves for the test."""
+        self.write(".gitignore", "built\n")
+        runs = self.tmp / "runs"
+        runs.write_text("")
+        self.write("build.py", "import os, pathlib, sys\nos.makedirs('built', exist_ok=True)\nruns = pathlib.Path(sys.argv[1])\n"
+                               "runs.write_text(runs.read_text() + 'x')\nsys.exit(len(runs.read_text()) == 1)\n")
+        self.configure(checks=[{"kind": "build", "cmd": '"%s" build.py "%s"' % (sys.executable, runs)}, '"%s" -c "import os; os.rmdir(\'built\')"' % sys.executable])
+        s = self.start()
+        self.assertEqual([c["unsteady"] for c in s["checks"]], [True, True])
+        self.assertFalse(s["editable"])
+
+    def test_a_check_that_reads_the_output_of_another(self):
+        self.write(".gitignore", "built\n")
+        reads = '"%s" -c "import os; os.stat(\'built\')"' % sys.executable
+        makes = '"%s" -c "import os; os.makedirs(\'built\', exist_ok=True)"' % sys.executable
+        for listed, steady in (([makes, reads], [True, True]), ([reads, makes], [False, True])):
+            self.configure(checks=listed)
+            self.assertEqual([not c["unsteady"] for c in self.start()["checks"]], steady)
+            session.abort(self.repo)
+
+    def built(self, committed):
+        """A project whose test reads a tracked file that the build makes from calc.py."""
+        self.write("dist/calc.py", committed)
+        self.write("build.py", "import shutil, calc\nshutil.copyfile('calc.py', 'dist/calc.py')\n")
+        self.write("try.py", "import sys\nsys.path.insert(0, 'dist')\nsys.dont_write_bytecode = True\nimport calc\ncalc.never_called\n")
+        self.configure(checks=['"%s" -B %s.py' % (sys.executable, n) for n in ("build", "try")])
+        self.start()
+        self.cut("never_called")
+        return session.commit(self.repo)["problems"]
+
+    def test_a_test_that_needs_the_build_before_it_still_judges(self):
+        for committed in (CALC, "old = 1\n"):
+            self.assertIn("try.py` fails after this change", self.built(committed)[0])
+            session.abort(self.repo)
+
     def test_new_file_in_the_index_is_still_new(self):
         self.start()
         self.write("extra.py", "x = 1\n", self.tree)
@@ -302,7 +894,7 @@ class DeliveryTest(Case):
     def test_a_refused_deletion_is_remembered(self):
         self.write("beacon.py", "print('ping')\n")
         self.commit("beacon")
-        for expected in ([], ["beacon.py: was deleted before and the user turned that down."]):
+        for expected in ([], ["beacon.py: was deleted before, and the user turned that down or merged it elsewhere."]):
             self.start()
             self.write(session.LEDGER, json.dumps({"delete": ["beacon.py"]}), self.tree)
             self.assertEqual(session.commit(self.repo)["problems"], expected)
@@ -458,6 +1050,15 @@ class UnfinishedTest(Case):
         problems = "\n".join(session.commit(self.repo)["problems"])
         self.assertIn(words, problems)
 
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "every file is readable")
+    def test_a_file_that_cannot_be_read(self):
+        self.write("wip.py", "from calc import never_called\n")
+        (self.repo / "wip.py").chmod(0)
+        self.start()
+        self.cut("never_called")
+        with self.assertRaisesRegex(core.Stop, "wip.py cannot be read"):
+            session.commit(self.repo)
+
     def test_new_file(self):
         self.write("wip.py", "from calc import never_called\n")
         self.refused("unfinished work (new file wip.py)")
@@ -467,6 +1068,105 @@ class UnfinishedTest(Case):
         self.write("feature.py", "from calc import never_called\n")
         self.commit("feature")
         self.git("checkout", "-q", "main")
+        self.refused("branch feature")
+
+    def feature(self, *names):
+        self.git("checkout", "-q", "-b", "feature")
+        for name in names:
+            self.write(name + ".py", "from calc import never_called\n")
+            (self.repo / (name + ".png")).write_bytes(b"\x89PNG\0" + name.encode())
+            self.commit(name)
+        self.git("checkout", "-q", "main")
+
+    def accepted(self):
+        for name in ("one.py", "two.py"):  # the branch's code is gone again, only the branch is left
+            if (self.repo / name).exists():
+                (self.repo / name).unlink()
+        self.write("calc.py", CALC + "\n\ndef later():\n    return 1\n")
+        self.commit("later")
+        self.start()
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+
+    def test_squash_merged_branch_is_finished(self):
+        self.feature("one", "two")
+        self.write("other.txt", "main moved on\n")
+        self.commit("other")
+        self.git("merge", "-q", "--squash", "feature")
+        self.commit("squashed")
+        self.accepted()
+
+    def test_reverted_branch_is_unfinished(self):
+        self.feature("one")
+        self.git("merge", "-q", "--squash", "feature")
+        self.commit("squashed (#7)")
+        self.git("revert", "--no-edit", "HEAD")
+        self.git("commit", "-q", "--amend", "-m", "not yet")
+        self.refused("branch feature")
+        session.abort(self.repo)
+        self.write("more.txt", "another change in the same commit\n")
+        self.git("add", "more.txt")
+        self.git("commit", "-q", "--amend", "-m", 'Revert "squashed (#7)" (#8)')
+        self.refused(" took back)")
+
+    def test_a_merged_and_reverted_branch_can_return(self):
+        self.feature("one")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge pull request #12 from me/feature", "feature")
+        self.git("revert", "--no-edit", "-m", "1", "HEAD")
+        self.refused(" took back)")
+
+    def test_the_server_state_of_a_former_base(self):
+        self.feature("one")
+        for base in ("main", "develop"):  # and there is no server any more
+            self.git("update-ref", "refs/nightprune/" + base, "feature")
+        self.git("branch", "-D", "feature")
+        self.start()
+        self.cut("never_called")
+        self.assertEqual(session.commit(self.repo)["problems"], [])
+        self.assertEqual(self.git("for-each-ref", "refs/nightprune"), "")
+
+    def test_a_revert_that_differs_a_little(self):
+        self.feature("one")
+        self.git("merge", "-q", "--squash", "feature")
+        self.commit("Add one (#12)")
+        whole = self.git("rev-parse", "HEAD")
+        self.git("rm", "-q", "one.py")  # not one.png, so this is not the exact reverse
+        self.git("commit", "-q", "-m", "first")
+        for message in ('Revert "Add one" (#14)', 'revert "Add one"', "revert: Add one (#12), Add z (#11)", "fix: revert the page", "Back out\n\nThis reverts commits %s and 1234567." % whole,
+                        "Reverts #11 and #12", "Reverted #12", "Roll back #12", "This reverts merge request !12", "Back out the page for now",
+                        'ABC-12 Revert "Add one" and more', "[ABC-12] Revert one", "Prepare 1.2 (#15)\n\n* Revert \"Add one (#12)\"\n* More", "Prepare 1.2 (reverts #12)"):
+            self.git("commit", "-q", "--amend", "-m", message)
+            self.assertIn("never_called", " ".join(t for l, t in source.Unfinished(self.repo, "HEAD").texts if l.endswith(" took back")), message)
+        self.refused(" took back)")
+        session.abort(self.repo)
+        self.git("commit", "-q", "--amend", "-m", "Make reversals easy")
+        self.accepted()
+
+    def test_work_in_a_merge_commit_is_unfinished(self):
+        self.write("use.txt", "")
+        self.commit("use")
+        self.feature("one")
+        self.git("cherry-pick", "feature")
+        self.git("checkout", "-q", "feature")
+        self.git("merge", "-q", "--no-commit", "--no-ff", "-X", "ours", "main")
+        self.write("merged.py", "from calc import never_called\n")
+        self.commit("merge by hand")
+        self.git("checkout", "-q", "main")
+        self.git("rm", "-q", "one.py")
+        self.commit("gone")
+        self.refused("branch feature")
+
+    def test_branch_names_and_settings_that_confuse_git(self):
+        self.git("config", "log.follow", "true")
+        self.write("docs/a.txt", "a\n")
+        self.commit("docs")
+        self.feature("one")
+        self.git("branch", "-m", "feature", "docs")
+        self.refused("branch docs")
+
+    def test_partly_merged_branch_is_unfinished(self):
+        self.feature("one", "two")
+        self.git("cherry-pick", "feature~1")
         self.refused("branch feature")
 
     def test_a_mention_in_the_readme_changes_nothing(self):
@@ -611,7 +1311,21 @@ class NightlyTest(Case):
             result = nightly.nightly(if_due=True)[0]
         self.assertIn("claude does not answer: not logged in", result["result"])
         self.assertEqual(told, ["No run tonight. claude does not answer: not logged in"])
+        core.write_json(core.home() / "last-run.json", {"started": 0, "results": []})
+        with mock.patch.object(agents, "pick", lambda name=None: "claude"), mock.patch.object(nightly, "notify", told.append), \
+                mock.patch.object(agents, "ping", lambda name: (True, "")), mock.patch.object(nightly, "blocked", lambda p: True):
+            nightly.nightly(if_due=True)
+        self.assertEqual(told[1:], ["Not allowed to read: app"])
         self.assertEqual(self.git("branch", "--list", "nightprune/*"), "")
+
+    @unittest.skipUnless(hasattr(os, "nice"), "Task Scheduler sets the priority")
+    def test_the_scheduled_run_lets_other_programs_go_first(self):
+        with mock.patch.object(agents, "pick", lambda name=None: "claude"), mock.patch.object(nightly.os, "nice") as nice:
+            nightly.nightly([])
+            nice.assert_not_called()
+            core.write_json(core.home() / "last-run.json", {"started": 0, "results": []})
+            nightly.nightly(if_due=True)
+            nice.assert_called_once_with(10)
 
     def test_due(self):
         at = lambda *a: datetime.datetime(2027, 1, *a)
@@ -802,6 +1516,127 @@ class PartsTest(Case):
         self.assertEqual(set(source.definitions("/** @type {X} */ const a = 1\n/* function b */\n", "js")), {"a"})
         self.assertEqual(source.definitions(text, "js"), {"Orders": {None}, **{n: {"Orders"} for n in ("total", "refund", "cancel", "handler", "updateMany")}})
 
+    @unittest.skipIf(os.name == "nt", "modes of files")
+    def test_remove_tree_opens_what_is_closed_and_leaves_links_alone(self):
+        outside = self.tmp / "outside"
+        outside.write_text("x")
+        outside.chmod(0o644)
+        for mode in (0o555, 0):
+            folder = self.tmp / "gone/inner"
+            folder.mkdir(parents=True)
+            (folder / "file").write_text("x")
+            (folder / "link").symlink_to(outside)
+            folder.chmod(mode)
+            self.assertTrue(core.remove_tree(self.tmp / "gone"), oct(mode))
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
+        inner = self.tmp / "gone/a/b/c"
+        inner.mkdir(parents=True)
+        os.link(str(outside), str(inner / "same"))
+        inner.chmod(0o555)
+        for folder in (inner.parent, inner.parent.parent):
+            folder.chmod(0)
+        self.assertTrue(core.remove_tree(self.tmp / "gone"))
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
+        deep = os.path.join(str(self.tmp / "gone"), *["d"] * 380)
+        os.makedirs(deep)
+        while len(deep) > len(str(self.tmp / "gone")):
+            os.chmod(deep, 0)
+            deep = os.path.dirname(deep)
+        self.assertTrue(core.remove_tree(self.tmp / "gone"))
+
+    def test_renamed_imports(self):
+        for text in ("import { a as plus } from 'x'", "import {\r\n  b,\r\n  a as plus,\r\n} from 'x'", "from x import (b,\n    a as plus)", "import x.y as plus",
+                     "import * as plus from 'x'", "from x import b, \\\n    a as plus"):
+            self.assertTrue(source.renamed_import("plus", text), text)
+        for text in ("import calc\n\n# the same result as plus\n", "import calc  # the same as plus", "import x\nwith x.y() as plus:\n", "import a.B\n\nval x = y as plus\n",
+                     "select a\nfrom trades\n\nselect sum(a) as plus from t", "import { a as plusone } from 'x'", "import { a as plus$ } from 'x'", "use this module as plus"):
+            self.assertFalse(source.renamed_import("plus", text), text)
+        self.assertFalse(source.renamed_import("plus", "def f():\n    from x import a as plus\n"))  # counts only inside f
+        began = time.time()
+        source.renamed_import("plus", "import,2021,7,tonnes\n" * 50000 + "import { a, b\n" * 5000)
+        self.assertLess(time.time() - began, 2)
+
+    def leftovers(self, lost="calc.js", was="function addUp() {}\naddUp(1);\n", unsure=False, **files):
+        for name, text in files.items():
+            self.write(name.replace("__", "/").replace("_", "."), text)
+        self.git("add", "-A")
+        return guard.leftovers(source.Tree(self.repo), {"addUp": lost}, {lost: was})[unsure]
+
+    def test_an_import_from_the_file_that_lost_the_name(self):
+        """Another file that defines the name does not help, so the user gets to see it."""
+        uses = "import { addUp } from '%s';\naddUp(1);\n"
+        self.write("lib/other.js", "export function addUp() {}\n")
+        for module, seen in (("./calc.js", 1), ("./calc", 1), ("@/calc", 1), ("./lib/other.js", 0), ("@/lib/other", 0), ("mathlib", 0), ("@x/lib/calc", 0)):
+            self.assertEqual(self.leftovers(unsure=True, calc_js="x();\n", app_js=uses % module), {"addUp": ["app.js"]} if seen else {}, module)
+            self.assertEqual(self.leftovers(), {}, module)
+        self.write("app.js", uses % "./calc.js")
+        for text in ("export { addUp } from './lib/other.js';\n", "export * from './lib/other.js';\n", "import { addUp } from './lib/other.js';\nexport { addUp };\n",
+                     "export { default } from './lib/other.js';\n", "const a = require('./lib/other');\nmodule.exports = { ...a };\n", "exports.addUp = require('./lib/other').addUp;\n"):
+            self.assertEqual(self.leftovers(unsure=True, calc_js=text), {}, text)
+        self.assertEqual(self.leftovers(unsure=True, calc_js="import { addUp } from './lib/other.js';\naddUp(1);\n"), {"addUp": ["app.js"]})
+
+    def test_a_python_import_from_the_file_that_lost_the_name(self):
+        self.write("pkg/other.py", "def addUp():\n    pass\n")
+        self.write("b/app/rows.py", "def addUp():\n    pass\n")
+        for lost, user, text, seen in (
+                ("pkg/rows.py", "pkg/app.py", "from .rows import addUp", 1), ("pkg/rows.py", "app.py", "from pkg.rows import addUp", 1),
+                ("lib/pkg/rows.py", "app.py", "from pkg.rows import addUp", 1), ("pkg/rows.py", "pkg/sub/app.py", "from ..rows import addUp", 1),
+                ("pkg/__init__.py", "pkg/app.py", "from . import addUp", 1), ("pkg/__init__.py", "app.py", "from pkg import addUp", 1),
+                ("pkg/rows.py", "app.py", "from pkg.other import addUp", 0), ("rows.py", "app.py", "from arrows import addUp", 0),
+                ("core/rows.py", "app.py", "from django.utils.rows import addUp", 0), ("a/app/rows.py", "b/app/main.py", "from app.rows import addUp", 0),
+                ("a/app/rows.py", "a/app/main.py", "from app.rows import addUp", 1)):
+            self.write(lost, "x = 1\n")
+            self.write(user, text + "\n")
+            self.assertEqual(self.leftovers(lost=lost, was="def addUp():\n    pass\n", unsure=True), {"addUp": [user]} if seen else {}, text)
+            self.assertEqual(self.leftovers(lost=lost, was="def addUp():\n    pass\n"), {}, text)
+            (self.repo / user).unlink()
+            (self.repo / lost).unlink()
+
+    def test_a_library_in_the_project_defines_its_names(self):
+        self.assertEqual(self.leftovers(vendor__sums_js="function addUp() {}\n", app_js="addUp(1);\n"), {})
+
+    def test_a_member_that_an_import_does_not_replace(self):
+        for text in ("import { format as addUp } from './x.js';\nclass View {\n  title() {\n    return this.addUp(1);\n  }\n}\n", "import { format as addUp } from './x.js';\naddUp(1);\n"):
+            self.assertEqual(self.leftovers(calc_js=text), {"addUp": ["calc.js"]} if "this" in text else {})
+
+    def test_bundles_that_import_each_other(self):
+        self.write("dist/calc.js", "export function addUp() {}\n")
+        self.assertEqual(self.leftovers(lost="src/calc.js", dist__index_js="export { addUp } from './calc.js';\n"), {})
+
+    def test_a_local_variable_in_the_file_that_lost_the_name(self):
+        calc = "import { sum as addUp } from './sum.js';\nfunction label() {\n  const addUp = 1;\n  return addUp;\n}\n"
+        self.assertEqual(self.leftovers(was=calc + "class Cart {\n  addUp() {\n  }\n}\n", calc_js=calc, app_js="new Cart().addUp();\n"), {"addUp": ["app.js"]})
+
+    def test_a_renamed_import_in_an_indented_script(self):
+        was = "<script>\n  function addUp(d) {\n  }\n  addUp(1);\n</script>\n"
+        text = "<script>\n  import { sum as addUp } from './sum.js';\n  addUp(1);\n</script>\n"
+        self.assertEqual(self.leftovers(lost="App.svelte", was=was, App_svelte=text), {})
+
+    def test_an_import_from_a_large_file(self):
+        rows = "".join("const street%d = %d;\n" % (i, i) for i in range(50000))
+        self.assertEqual(self.leftovers(rows_js=rows + "export function addUp() {}\n", app_js="import { addUp } from './rows.js';\naddUp(1);\n"), {})
+
+    def test_a_new_name_in_one_file_says_nothing_about_others(self):
+        self.assertEqual(self.leftovers(other_js="import { plus as addUp } from 'mathlib';\naddUp(1);\n", app_js="import { addUp } from './calc.js';\naddUp(1);\n"),
+                         {"addUp": ["app.js", "other.js"]})
+
+    def test_a_fallback_import_is_a_use(self):
+        self.assertEqual(self.leftovers(app_js="import { addUp } from './calc.js';\nimport { sum as addUp } from './slow.js';\naddUp(1);\n"), {"addUp": ["app.js"]})
+
+    def test_the_file_that_had_its_own_copy(self):
+        self.assertEqual(self.leftovers(calc_js="import { sum as addUp } from './sum.js';\naddUp(1);\n"), {})
+
+    def test_a_script_in_a_build_folder_is_a_use(self):
+        self.assertEqual(self.leftovers(build__pack_js="const { addUp } = require('../calc.js');\naddUp(1);\n"), {"addUp": ["build/pack.js"]})
+
+    def test_a_bundle_defines_nothing(self):
+        self.assertEqual(self.leftovers(dist__bundle_js="function addUp() {}\naddUp();\n", app_js="import { addUp } from './calc.js';\naddUp(1);\n"), {"addUp": ["app.js"]})
+
+    def test_no_leads_from_a_huge_file(self):
+        self.write("schema.py", "".join("class Query%dArguments:\n    pass\n\n\n" % i for i in range(30000)))
+        self.commit("schema")
+        self.assertEqual({c["path"] for c in source.Tree(self.repo).candidates() if c["name"]}, {"calc.py"})
+
     def test_pages_and_start_scripts_count_as_use(self):
         self.write("package.json", json.dumps({"main": "index.js", "scripts": {"start": "node --inspect server"}}))
         self.write("index.js", "module.exports = 1;\n")
@@ -896,6 +1731,18 @@ class PartsTest(Case):
         found = self.names()
         self.assertTrue(checks.run_check(found["gradle assembleDebug"], self.repo, 30)["ok"])
         self.assertIn("gradle testDebugUnitTest", found)
+
+    def test_tsc_looks_into_the_projects_of_an_empty_root(self):
+        self.write("node_modules/.bin/tsc" + (".cmd" if core.WINDOWS else ""), "")
+        asked = lambda: [argv[argv.index("-p") + 1] for name, argv, _ in leads.commands(self.repo) if name == "tsc"]
+        self.write("tsconfig.json", '{"include": ["src"], "references": [{"path": "./lib"}]}')
+        self.assertEqual(asked(), ["tsconfig.json"])
+        self.write("tsconfig.app.json", "{}")
+        self.write("lib/tsconfig.json", '{"files": [], "references": [{"path": "./tsconfig.lib.json"}, {"path": ".."}]}')
+        self.write("lib/tsconfig.lib.json", "{}")
+        self.write("tsconfig.json", '{\n  "$schema": "https://json.schemastore.org/tsconfig",\n  "files": [],\n  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./lib" },\n'
+                                    '    // { "path": "./old" }\n    { "path": "./gone" }]\n}')
+        self.assertEqual(asked(), ["tsconfig.json", "tsconfig.app.json", "lib/tsconfig.json", "lib/tsconfig.lib.json"])
 
     @unittest.skipIf(os.name == "nt", "launchers on Windows hold the path in a binary")
     def test_copied_environment_does_not_point_at_the_original(self):
@@ -1007,6 +1854,26 @@ class PartsTest(Case):
     def test_schedule_time_is_checked(self):
         with self.assertRaises(core.Stop):
             schedule.install("25:00")
+
+    def test_the_named_python_runs_the_job_from_then_on(self):
+        jobs = []
+        with mock.patch.object(schedule, "kind", lambda: "launchd"), mock.patch.object(agents, "pick", lambda name=None: "claude"), \
+                mock.patch.object(schedule, "_mac_install", lambda *at: jobs.append(schedule._job()[0])), mock.patch.object(schedule, "test", dict):
+            schedule.install("04:17", python=sys.executable)
+            schedule.install("05:00")
+            with self.assertRaises(core.Stop):
+                schedule.install("05:00", python=str(self.tmp / "nothing"))
+        self.assertEqual(jobs, [sys.executable] * 2)
+
+    def test_a_silent_job_does_not_blame_the_folders(self):
+        core.save_settings({"projects": [str(self.repo)], "agent": None})
+        for answer, blocked in ((None, []), ({"ok": True, "detail": ""}, [str(self.repo)])):  # the second one waits for a dialog
+            def trigger():
+                if answer:
+                    core.write_json(core.home() / "ping.json", answer)
+                return True
+            with mock.patch.object(schedule, "trigger", trigger):
+                self.assertEqual(schedule.test(wait=-59)["blocked"], blocked)
 
     @unittest.skipIf(os.name == "nt", "no crontab on Windows")
     def test_crontab_keeps_other_entries(self):

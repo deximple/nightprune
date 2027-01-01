@@ -39,13 +39,20 @@ def refresh_copy():
         sync_skill()
 
 
+def _works(exe):
+    return run([exe, "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], Path.home(), 30).ok
+
+
 def _python():
-    """An interpreter path that survives upgrades and removed virtual environments."""
+    """An interpreter path that survives upgrades and removed virtual environments, or the one the user named."""
+    chosen = settings().get("python")
+    if chosen and _works(chosen):
+        return chosen
     if WINDOWS:
         quiet = Path(sys.executable).with_name("pythonw.exe")
         return str(quiet if quiet.exists() else sys.executable)
     for exe in ("/usr/bin/python3", shutil.which("python3"), sys.executable):
-        if exe and run([exe, "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], Path.home(), 30).ok:
+        if exe and _works(exe):
             return exe
     raise Stop("Python 3.8 or newer is needed.")
 
@@ -222,15 +229,19 @@ def test(wait=150):
         answer = read_json(result, {})
     if (home() / "ping-request").exists():
         (home() / "ping-request").unlink()
-    return dict({"ok": False, "detail": "the scheduled job gave no answer", "blocked": projects}, real=True, **answer)
+    # Without the second part of the answer, the job still waits for a dialog about a folder.
+    return dict({"ok": False, "detail": "the scheduled job gave no answer", "blocked": projects if answer else []}, real=True, **answer)
 
 
-def install(at, agent=None):
+def install(at, agent=None, python=None):
     if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", at):
         raise Stop("Give the time as HH:MM, for example 04:17.")
+    if python and not _works(python):
+        raise Stop("%s is not a Python of version 3.8 or newer." % python)
     hour, minute = map(int, at.split(":"))
     how = kind()
     conf = settings()
+    conf.update({"python": os.path.abspath(python)} if python else {})
     conf.update(time=at, env=_capture_env(), agent=agents.pick(agent or conf.get("agent")))
     save_settings(conf)
     if not (home() / "last-run.json").exists():

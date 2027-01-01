@@ -21,7 +21,7 @@ Everything is optional. Without this file nightprune detects the checks and uses
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `base` | Branch to clean | The repository's default branch |
+| `base` | Branch to clean. When the local branch has nothing of its own, the run starts from the newer commit on `origin`, unless the dependencies changed there and no `setup` installs them. `deliver: merge` always uses the local branch, and `deliver: pr` the one on `origin` | The repository's default branch |
 | `checks` | Commands that decide whether a change is safe. `kind` is `test`, `build`, `types` or `lint` | Detected |
 | `setup` | Prepares a fresh checkout. Runs after installed dependencies such as `node_modules` and `.venv` were copied. On Windows a virtual environment is not copied when `setup` is set | None |
 | `copy` | Files git ignores but the checks need. The agent can read them, so do not list real secrets | None |
@@ -34,7 +34,7 @@ Everything is optional. Without this file nightprune detects the checks and uses
 | `allow_download` | Let `npx` and `uvx` fetch fixed versions of knip, vulture and ruff when they are not installed | `false` |
 | `language` | Language of the explanations in the report | English |
 
-`checks` and `setup` run as shell commands, like the scripts in `package.json`. The checks run many times in one night, so leave out slow ones that add little. A check that fails when it runs a second time on the same code is not used.
+`checks` and `setup` run as shell commands, like the scripts in `package.json`. The checks run many times in one night, so leave out slow ones that add little. A check that fails when it runs again on the same code is not used. One that fails in only one of three runs can still turn a change down, but a pass proves nothing and `merge` leaves the branch to you. If tests time out on a busy computer, give them more time in the command, as in `npx vitest run --testTimeout=30000`.
 
 ## For the machine: `~/.nightprune/config.json`
 
@@ -48,6 +48,7 @@ Everything is optional. Without this file nightprune detects the checks and uses
 | `max_usd` | Spending limit in US dollars for one call, Claude Code only | 5 |
 | `active_days` | A project with no commit for this many days is skipped | 14 |
 | `time` | Time of the daily run. Change it with `schedule install --time HH:MM`; editing it here does not move the job | 04:17 |
+| `python` | The Python that runs the daily job. Set it with `schedule install --python PATH` | The system's own |
 | `env` | PATH and the agents' config folders, captured by `schedule install` | |
 
 Reports are in `~/.nightprune/reports/DATE/`. The log on macOS and with cron is `~/.nightprune/nightly.log`; with systemd use `journalctl --user -u nightprune`.

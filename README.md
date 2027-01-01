@@ -55,19 +55,19 @@ The agent only edits files. A script does everything that has to be reliable.
 | Risk | What nightprune does |
 | --- | --- |
 | It changes files you are working on | It works in a separate git worktree and leaves a branch. Your checkout and your main branch stay as they are, unless you turn on automatic merging |
-| Code looks dead, but your unfinished work needs it | It reads your uncommitted changes, new files, stashes, other worktrees and recent branches, and rejects the removal of any function, class or file they use |
+| Code looks dead, but your unfinished work needs it | It reads your uncommitted changes, new files, stashes, other worktrees and recent branches that are not merged yet, and rejects the removal of any function, class or file they use |
 | The tests pass because they test nothing | Before it starts, it breaks files on purpose. If no check notices, it only writes a report |
 | A changed file has no test | It breaks each changed file on purpose too, and lists the ones no check noticed, so you know where to look |
 | The agent makes tests pass by changing them | Edits to tests are rejected, and so is a run with fewer tests than before |
 | A framework calls code by name | The agent must rule out a list of hidden callers for each language. Removing a function that other code still calls, or a file that code or configuration still names, is rejected |
 | The branch is too big to review | It stops at 20 files and 800 lines a night |
-| Branches pile up | A project is skipped until you merge or delete its last branch. What you turned down is not suggested again |
+| Branches pile up | A project is skipped until you merge or delete its last branch. What you turned down, or put back later, is not suggested again |
 
 It can still be wrong about code that is called from outside the project, such as a script that a server starts by name. Read the branch before you merge it.
 
 ## What runs at night
 
-`nightprune schedule install` adds one daily job to the scheduler your system already has: launchd on macOS, a systemd user timer or cron on Linux, Task Scheduler on Windows. It needs no admin rights. If the computer was asleep or off at that time, the job runs when it is back.
+`nightprune schedule install` adds one daily job to the scheduler your system already has: launchd on macOS, a systemd user timer or cron on Linux, Task Scheduler on Windows. It needs no admin rights and runs with low priority. If the computer was asleep or off at that time, the job runs when it is back.
 
 Each night starts with one very short call to see whether your agent answers. Projects without a commit in the last 14 days are skipped, and so are projects in which nothing changed since a run that found nothing. They cost nothing beyond that call.
 
