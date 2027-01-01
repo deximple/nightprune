@@ -1554,7 +1554,7 @@ class PartsTest(Case):
         self.assertFalse(source.renamed_import("plus", "def f():\n    from x import a as plus\n"))  # counts only inside f
         began = time.process_time()
         source.renamed_import("plus", "import,2021,7,tonnes\n" * 50000 + "import { a, b\n" * 5000)
-        self.assertLess(time.process_time() - began, 2)
+        self.assertLess(time.process_time() - began, 20)  # 0.3 s on a laptop, 2 s on a loaded Windows runner, minutes if every import rescans the text
 
     def leftovers(self, lost="calc.js", was="function addUp() {}\naddUp(1);\n", unsure=False, **files):
         for name, text in files.items():
