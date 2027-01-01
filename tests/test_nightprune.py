@@ -726,7 +726,7 @@ class DeliveryTest(Case):
             runs.write_text("")
             self.write("calc.py", "import math\n\n\ndef add(a, b):\n    return a + b + 0 * math.floor(1)\n\n\ndef never_called(a):\n    return a\n")
             self.write("fix.py", "import pathlib, sys\nruns, calc = pathlib.Path(sys.argv[1]), pathlib.Path('calc.py')\nruns.write_text(runs.read_text() + 'x')\n"
-                                 "text = calc.read_text()\ncalc.write_text(text if 'import math' in text else 'import math\\n' + text)\nsys.exit(%r and len(runs.read_text()) == 1)\n" % unsteady)
+                                 "text = calc.read_text()\ncalc.write_bytes((text if 'import math' in text else 'import math\\n' + text).encode())\nsys.exit(%r and len(runs.read_text()) == 1)\n" % unsteady)
             tests = '"%s" -m unittest discover -s tests' % sys.executable
             self.configure(checks=[{"name": "lint --fix", "kind": "lint", "cmd": '"%s" fix.py "%s"' % (sys.executable, runs)}, tests])
             self.assertEqual([c["unsteady"] for c in self.start()["checks"]], [unsteady, False])
@@ -737,7 +737,7 @@ class DeliveryTest(Case):
 
     def test_a_check_that_undoes_the_edit(self):
         self.write("fix.py", "import pathlib\ncalc = pathlib.Path('calc.py')\ntext = calc.read_text()\n"
-                             "calc.write_text(text if 'never_' in text else text + '\\n\\ndef never_' + 'called():\\n    return [\\n' + 9 * '        0,\\n' + '    ]\\n')\n")
+                             "calc.write_bytes((text if 'never_' in text else text + '\\n\\ndef never_' + 'called():\\n    return [\\n' + 9 * '        0,\\n' + '    ]\\n').encode())\n")
         self.configure(checks=[{"name": "fix", "kind": "lint", "cmd": '"%s" fix.py' % sys.executable}, '"%s" -m unittest discover -s tests' % sys.executable])
         self.start()
         self.cut("never_called")
@@ -786,7 +786,7 @@ class DeliveryTest(Case):
     def formatted(self, text, *checks):
         self.write("calc.py", text)
         self.write("fmt.py", "import pathlib, sys\ncalc = pathlib.Path('calc.py')\ntext = calc.read_text()\nclean = text.replace(' \\n', '\\n')\n"
-                             "if sys.argv[1:] == ['--check']:\n    sys.exit(text != clean)\ncalc.write_text(clean)\n")
+                             "if sys.argv[1:] == ['--check']:\n    sys.exit(text != clean)\ncalc.write_bytes(clean.encode())\n")
         self.configure(checks=[c.replace("python", '"%s"' % sys.executable) for c in checks + ("python -m unittest discover -s tests",)])
         self.start()
         self.write("calc.py", text[:text.index("def other_dead")] + "DONE = 1 \n", self.tree)
@@ -1552,9 +1552,9 @@ class PartsTest(Case):
                      "select a\nfrom trades\n\nselect sum(a) as plus from t", "import { a as plusone } from 'x'", "import { a as plus$ } from 'x'", "use this module as plus"):
             self.assertFalse(source.renamed_import("plus", text), text)
         self.assertFalse(source.renamed_import("plus", "def f():\n    from x import a as plus\n"))  # counts only inside f
-        began = time.time()
+        began = time.process_time()
         source.renamed_import("plus", "import,2021,7,tonnes\n" * 50000 + "import { a, b\n" * 5000)
-        self.assertLess(time.time() - began, 2)
+        self.assertLess(time.process_time() - began, 2)
 
     def leftovers(self, lost="calc.js", was="function addUp() {}\naddUp(1);\n", unsure=False, **files):
         for name, text in files.items():

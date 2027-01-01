@@ -8,7 +8,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 
-from .core import NO_WINDOW, Stop, git, git_ok, git_z, home
+from .core import NO_WINDOW, Stop, git, git_z, home
 
 LANGS = {
     "js": ".js .jsx .ts .tsx .mjs .cjs .mts .cts .vue .svelte .astro",

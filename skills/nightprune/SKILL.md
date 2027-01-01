@@ -4,7 +4,7 @@ description: Removes dead code from projects in active development and simplifie
 license: MIT
 compatibility: Needs git and Python 3.8 or newer. Works on macOS, Linux and Windows. The nightly run needs Claude Code, Codex, OpenCode, Grok or Antigravity on PATH.
 metadata:
-  version: "0.1.1"
+  version: "0.1.2"
 ---
 
 # nightprune
@@ -28,7 +28,7 @@ Run it as `python3 <this skill's folder>/scripts/nightprune.py` (`py -3` on Wind
 4. Dead code: read [references/pass-dead.md](references/pass-dead.md), edit files in the worktree, write the notes file, then run `nightprune commit PATH`. Keep each commit to one theme, so that the user can drop one without losing the rest.
 5. If the commit is rejected, your edits and the notes file are still there, and files that the notes deleted are back. Fix or undo what the message names, correct the notes file to match, and commit again. Undo a removal rather than changing other code to make a check pass.
 6. Repeat while removals expose more dead code. Then do the same with [references/pass-simplify.md](references/pass-simplify.md), unless the user only asked for dead code.
-7. Run `nightprune finish PATH`. Tell the user what went, what you left alone and why, which files no check covers, and how to merge. Merge or push only if they ask.
+7. Run `nightprune finish PATH`. Tell the user what went, what you left alone and why, which files no check covers, and how to merge. If `tsc` or `ruff` lines in the leads were right, offer to turn that check on in the project (`noUnusedLocals`, `F401`), as a separate change after the merge. Merge or push only if they ask.
 
 `nightprune abort PATH` throws a session away, for example when `start` was cut off or the user changes their mind.
 

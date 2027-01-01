@@ -463,7 +463,7 @@ def finish(repo, leads=(), notes=()):
     session = open_session(repo)
     state = load(repo)
     tip = expected_tip(repo, session)
-    checkout, commits, notes = session["checkout"], session["commits"], list(notes)
+    commits, notes = session["commits"], list(notes)
     lost = open_edits(session)
     if lost:
         notes.append("Edits that were not committed were thrown away: %s." % ", ".join(lost[:10]))

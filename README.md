@@ -125,7 +125,7 @@ Reports and settings stay in `~/.nightprune` until you delete that folder.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests
+python3 tests/parallel.py
 ```
 
 [MIT](LICENSE)

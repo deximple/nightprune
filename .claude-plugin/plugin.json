@@ -1,6 +1,6 @@
 {
   "name": "nightprune",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Removes dead code from active projects every night and proves each change with the project's own checks.",
   "license": "MIT",
   "keywords": [
